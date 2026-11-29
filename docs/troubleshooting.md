@@ -34,8 +34,11 @@ If you do not see the alert, examine the notification settings of your operating
 
 **Several Windows recovery icons appear, or clicking an icon does nothing.**
 Update with `proxy-update`. Recovery workers share one tray icon per Windows
-session. Click it for connection status, or right-click for status, recovery logs
+session. Click it for connection cards with separate Claude/Codex health, or
+right-click for status, recovery logs
 and **Hide icon (recovery stays on)**. A new alert can show the icon again.
+The status panel follows your Windows light/dark app theme and refreshes every
+two seconds while open. Closing it keeps your connections running.
 Each node still has its own background recovery worker. Updating the script does
 not replace workers that are already running: restart those connections to load
 the change. To stop a connection, use `tunnel-stop -node NAME`; `cc-stop` stops all

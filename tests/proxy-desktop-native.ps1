@@ -71,6 +71,18 @@ try {
  Wait-Until {$leader.Sync.Visible -and $leader.Sync.SubmittedCount -gt $before} 'new alert re-shows the icon'
  $leader.Commands.Enqueue('status')
  Wait-Until {$leader.Sync.StatusOpen} 'status window opens without blocking the notification pump'
+ Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+ $processCondition=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ProcessIdProperty,$PID)
+ $titleCondition=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty,'Claude Proxy - Connection status')
+ $windowCondition=New-Object Windows.Automation.AndCondition($processCondition,$titleCondition)
+ $statusWindow=[Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Children,$windowCondition)
+ Assert ($null -ne $statusWindow) 'native status window is inaccessible'
+ $closeButton=$statusWindow.FindFirst([Windows.Automation.TreeScope]::Descendants,(New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty,'Close')))
+ Assert ($null -ne $closeButton) 'accessible close button is missing'
+ $closeButton.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+ try {Wait-Until {-not $leader.Sync.StatusOpen} 'native close action'} catch {throw "$_; notifier state: $($leader.Sync|ConvertTo-Json -Compress)"}
+ $leader.Commands.Enqueue('status')
+ Wait-Until {$leader.Sync.StatusOpen} 'status window reopens after close'
  $before=$leader.Sync.SubmittedCount
  Assert (Send-RecoveryDesktopNotification $follower test 'Codex') 'notification with status open rejected'
  Wait-Until {$leader.Sync.SubmittedCount -gt $before} 'status window keeps processing alerts'
