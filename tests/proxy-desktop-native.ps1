@@ -29,6 +29,7 @@ try {
  $leaders=@($contexts|Where-Object {$_.Sync.Leader})
  Assert ($leaders.Count -eq 1) "five workers must share one tray owner; got $($leaders.Count)"
  $leader=$leaders[0]
+ try {Wait-Until {$leader.Sync.TrayState -eq 'off'} 'tray icon shows that nothing is connected'} catch {throw "$_; $($leader.Sync.ViewError)"}
  $follower=@($contexts|Where-Object {-not $_.Sync.Leader})[0]
  Assert (Send-RecoveryDesktopNotification $follower test 'Codex') 'follower notification rejected'
  Wait-Until {$leader.Sync.SubmittedCount -ge 1 -and $leader.Sync.Visible} 'follower delivery to shared tray'

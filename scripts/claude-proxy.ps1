@@ -755,37 +755,138 @@ function Get-RecoveryDesktopMessage {
     }
     return $null
 }
+# Names shown to people: 'main' is the default connection, a node is its own
+# name as written in the settings, and a chained node reads "sg via jp".
+function Get-RecoveryDisplayName {
+    param([string]$Slot)
+    if (-not $Slot -or $Slot -eq 'main') {return 'Default'}
+    $parts=($Slot -replace '^node-','') -split '-via-',2
+    if ($parts.Count -gt 1) {return "$($parts[0]) via $($parts[1])"}
+    return $parts[0]
+}
+# One record per running connection. Status is Connected, Connecting,
+# Reconnecting or Problem; Detail says why and what to do when the worker knows.
 function Get-RecoveryTrayConnections {
-    param([string]$Root)
+    param([string]$Root,[switch]$WithSessions)
     $rows=@(foreach ($dir in Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue) {
         try {
             $owner=[IO.File]::ReadAllText((Join-Path $dir.FullName 'owner.json')) | ConvertFrom-Json -ErrorAction Stop
             $process=Get-Process -Id ([int]$owner.ProcessId) -ErrorAction SilentlyContinue
             if (-not $process -or "$($process.StartTime.ToUniversalTime().Ticks)" -ne "$($owner.Started)") {continue}
             $cfg=[IO.File]::ReadAllText((Join-Path $dir.FullName 'descriptor.json')) | ConvertFrom-Json -ErrorAction Stop
-            $phases=@{}
+            $phases=@{};$conflict=$false;$outage=0.0
             foreach ($provider in @('claude','codex')) {
+                $phase='unknown'
                 try {
                     $healthPath=Join-Path $dir.FullName "$provider.json"
                     $state=$null
                     if ([IO.File]::GetLastWriteTimeUtc($healthPath).Ticks -ge [long]$owner.Started) {
                         $state=[IO.File]::ReadAllText($healthPath) | ConvertFrom-Json -ErrorAction Stop
                     }
-                    $phase=if ($state.failure_kind -eq 'conflict' -and $state.phase -ne 'healthy') {'conflict'} elseif ($state.phase) {$state.phase} else {'unknown'}
+                    if ($state.failure_kind -eq 'conflict' -and $state.phase -ne 'healthy') {$phase='conflict';$conflict=$true}
+                    elseif ($state.phase) {$phase=[string]$state.phase}
+                    if ($phase -ne 'healthy' -and $state.outage_start -and $state.observed_at) {
+                        $outage=[Math]::Max($outage,[double]$state.observed_at-[double]$state.outage_start)
+                    }
                 } catch {$phase='unknown'}
-                $phases[$provider]=switch ($phase) {healthy {'Online'} conflict {'Needs attention'} unknown {'Checking'} default {'Reconnecting'}}
+                $phases[$provider]=switch ($phase) {healthy {'Connected'} conflict {'Problem'} unknown {'Connecting'} default {'Reconnecting'}}
             }
-            $status=if ($phases.claude -eq 'Online' -and $phases.codex -eq 'Online') {'Connected'}
-                elseif ($phases.Values -contains 'Needs attention') {'Needs attention'}
-                elseif ($phases.Values -contains 'Checking') {'Checking'} else {'Reconnecting'}
-            $parts=($dir.Name -replace '^node-','') -split '-via-',2
-            [pscustomobject]@{Slot=$dir.Name;Name=$(if ($dir.Name -eq 'main') {'Default connection'} else {$parts[0].ToUpperInvariant()})
-                Route=$(if ($parts.Count -gt 1) {'via '+$parts[1].ToUpperInvariant()} elseif ($dir.Name -eq 'main') {'Primary route'} else {'Direct route'})
+            $status=if ($phases.claude -eq 'Connected' -and $phases.codex -eq 'Connected') {'Connected'}
+                elseif ($phases.Values -contains 'Problem') {'Problem'}
+                elseif ($phases.Values -contains 'Reconnecting') {'Reconnecting'} else {'Connecting'}
+            $detail=''
+            if ($status -ne 'Connected') {
+                # Records older than this worker belong to an earlier run.
+                $extra=@{}
+                foreach ($name in @('takeover','ssh')) {
+                    try {
+                        $path=Join-Path $dir.FullName "$name.json"
+                        if ([IO.File]::GetLastWriteTimeUtc($path).Ticks -ge [long]$owner.Started) {
+                            $extra[$name]=[IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop
+                        }
+                    } catch { }
+                }
+                $taken=$extra['takeover'];$sshClass=[string]$extra['ssh'].class
+                if ($conflict -or $taken.Port) {
+                    $status='Problem'
+                    $detail=if ($taken.Port) {"Port $($taken.Port) is in use by $(if ($taken.Name) {$taken.Name} else {'another program'}). Close it, then reconnect."}
+                        else {'A proxy port is in use by another program. Close it, then reconnect.'}
+                }
+                elseif ($sshClass -eq 'auth') {$status='Problem';$detail='The server refused your SSH key. Load the key (ssh-add), then reconnect.'}
+                elseif ($sshClass -eq 'hostkey') {$status='Problem';$detail="The server's host key changed. Check with your administrator before you trust it."}
+                elseif ($sshClass -eq 'forward') {$status='Problem';$detail='A proxy port is in use by another program. Close it, then reconnect.'}
+                elseif ($sshClass -eq 'network') {$detail='Cannot reach the server. Retrying automatically.'}
+            }
+            $sessions=-1
+            if ($WithSessions) {$sessions=[int](Get-RecoverySessionCount $dir.FullName)}
+            [pscustomobject]@{Slot=$dir.Name;Name=(Get-RecoveryDisplayName $dir.Name)
                 HTTP=$cfg.HTTP_PORT;SOCKS=$cfg.SOCKS_PORT;Claude=$phases.claude;Codex=$phases.codex;Status=$status
+                Detail=$detail;Minutes=[int][Math]::Floor($outage/60);Sessions=$sessions
                 OwnerId=[int]$owner.ProcessId;OwnerStarted=[string]$owner.Started}
         } catch { } # A stopping worker or a partially written record is skipped.
     })
     return $rows
+}
+# One line and one state for the header, the tray tooltip and the tray icon.
+function Get-RecoveryTraySummary {
+    param([object[]]$Connections)
+    $on=@($Connections | Where-Object {$_ -and $_.Status -ne 'Off'})
+    $connected=@($on | Where-Object {$_.Status -eq 'Connected'}).Count
+    $problems=@($on | Where-Object {$_.Status -eq 'Problem'}).Count
+    $state=if (-not $on.Count) {'off'} elseif ($problems) {'problem'} elseif ($connected -lt $on.Count) {'reconnecting'} else {'connected'}
+    $text=if (-not $on.Count) {'Nothing connected'}
+        elseif ($connected -eq $on.Count) {if ($on.Count -eq 1) {'Connected'} else {"All $($on.Count) connected"}}
+        else {"$connected of $($on.Count) connected"}
+    if ($problems -eq 1) {$text+=', 1 problem'} elseif ($problems -gt 1) {$text+=", $problems problems"}
+    return @{State=$state;Text=$text;Connected=$connected;On=$on.Count;Problems=$problems}
+}
+function Get-RecoveryStatusText {
+    param($Route)
+    switch ([string]$Route.Status) {
+        'Connected' {return 'Connected'}
+        'Off' {return 'Off'}
+        'Connecting' {return 'Connecting...'}
+        'Problem' {
+            if ($Route.Detail) {return [string]$Route.Detail}
+            return 'Something is blocking this connection. Open its log for details.'
+        }
+    }
+    $text=if ($Route.Claude -eq 'Connected' -and $Route.Codex -ne 'Connected') {'Codex is reconnecting'}
+        elseif ($Route.Codex -eq 'Connected' -and $Route.Claude -ne 'Connected') {'Claude is reconnecting'}
+        else {'Reconnecting'}
+    if ([int]$Route.Minutes -ge 1) {$text+=" for $([int]$Route.Minutes) min"}
+    if ($Route.Detail) {$text+=". $($Route.Detail)"}
+    return $text
+}
+# The tray icon shows the overall state by shape as well as colour: tick,
+# open arc, exclamation mark, or a hollow ring when nothing is connected.
+function New-RecoveryTrayIcon {
+    param([string]$State='off')
+    Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+    $color=switch ($State) {connected {'#2DA44E'} reconnecting {'#D4A017'} problem {'#D1343B'} default {'#8C959F'}}
+    $bitmap=New-Object Drawing.Bitmap 32,32
+    $g=[Drawing.Graphics]::FromImage($bitmap)
+    $fill=New-Object Drawing.SolidBrush ([Drawing.ColorTranslator]::FromHtml($color))
+    $white=New-Object Drawing.Pen ([Drawing.Color]::White),4
+    $ring=New-Object Drawing.Pen ([Drawing.ColorTranslator]::FromHtml($color)),4
+    try {
+        $g.SmoothingMode=[Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.Clear([Drawing.Color]::Transparent)
+        $white.StartCap=[Drawing.Drawing2D.LineCap]::Round;$white.EndCap=[Drawing.Drawing2D.LineCap]::Round
+        $white.LineJoin=[Drawing.Drawing2D.LineJoin]::Round
+        if ($State -in @('connected','reconnecting','problem')) {$g.FillEllipse($fill,2,2,28,28)}
+        if ($State -eq 'connected') {
+            $g.DrawLine($white,9,17,14,22);$g.DrawLine($white,14,22,23,11)
+        } elseif ($State -eq 'reconnecting') {
+            $g.DrawArc($white,9,9,14,14,300,270)
+        } elseif ($State -eq 'problem') {
+            $g.DrawLine($white,16,8,16,17);$g.FillEllipse([Drawing.Brushes]::White,13,20,6,6)
+        } else {
+            $g.DrawEllipse($ring,5,5,22,22)
+        }
+        # The handle lives as long as the icon; a tray owner keeps four at most.
+        return [Drawing.Icon]::FromHandle($bitmap.GetHicon())
+    } finally {$ring.Dispose();$white.Dispose();$fill.Dispose();$g.Dispose();$bitmap.Dispose()}
 }
 function Get-RecoveryDesktopPalette {
     param([string]$Theme='system')
@@ -793,8 +894,18 @@ function Get-RecoveryDesktopPalette {
     if ($Theme -eq 'system') {
         try {$dark=(Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme -ErrorAction Stop).AppsUseLightTheme -eq 0} catch { }
     }
-    if ($dark) {return @{Background='#101722';Surface='#192333';Card='#18212F';Stroke='#2B374B';Text='#F0F4FC';Muted='#9BAAC0';Accent='#A1ABFF';AccentWash='#252F52';Green='#71DFB1';GreenWash='#183C34';Amber='#F2C777';AmberWash='#463B27';NeutralWash='#273246'}}
-    return @{Background='#F5F7FB';Surface='#FFFFFF';Card='#FFFFFF';Stroke='#E2E7F0';Text='#1B263B';Muted='#707D93';Accent='#5965DD';AccentWash='#ECEEFF';Green='#127E5A';GreenWash='#E4F5ED';Amber='#986512';AmberWash='#FFF2D9';NeutralWash='#EDF0F5'}
+    if ($dark) {return @{Background='#101722';Surface='#192333';Card='#18212F';Stroke='#2B374B';Text='#F0F4FC';Muted='#9BAAC0';Accent='#A1ABFF';AccentWash='#252F52';Hover='#1F2B3F';Green='#71DFB1';GreenWash='#183C34';Amber='#F2C777';AmberWash='#463B27';Red='#FF9A9A';RedWash='#4A2630';NeutralWash='#273246'}}
+    return @{Background='#F5F7FB';Surface='#FFFFFF';Card='#FFFFFF';Stroke='#E2E7F0';Text='#1B263B';Muted='#5C687D';Accent='#4F5BD5';AccentWash='#ECEEFF';Hover='#E9EDF4';Green='#127E5A';GreenWash='#E4F5ED';Amber='#8A5A0B';AmberWash='#FFF2D9';Red='#B3261E';RedWash='#FCE8E6';NeutralWash='#EDF0F5'}
+}
+# @@Name@@ in a XAML text becomes a theme brush that can change while it shows.
+function ConvertTo-RecoveryXaml {
+    param([string]$Xaml,[hashtable]$Palette,[string]$ResourceTag)
+    $brushes=@(foreach ($key in $Palette.Keys) {
+        $Xaml=$Xaml.Replace("@@$key@@","{DynamicResource Proxy$key}")
+        '<SolidColorBrush x:Key="Proxy'+$key+'" Color="'+$Palette[$key]+'"/>'
+    }) -join "`n"
+    if ($ResourceTag) {$Xaml=$Xaml.Replace("<$ResourceTag>","<$ResourceTag>`n$brushes")}
+    return $Xaml
 }
 function New-RecoveryStatusView {
     param([string]$Theme='system')
@@ -803,160 +914,401 @@ function New-RecoveryStatusView {
     $xaml=@'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Claude Proxy - Connection status" Width="680" Height="760" MinWidth="540" MinHeight="460"
-        WindowStartupLocation="CenterScreen" WindowStyle="None" ResizeMode="CanResize"
-        Background="@@Background@@" Foreground="@@Text@@" FontFamily="Segoe UI" FontSize="13">
- <WindowChrome.WindowChrome><WindowChrome CaptionHeight="48" ResizeBorderThickness="6" GlassFrameThickness="0" CornerRadius="14" UseAeroCaptionButtons="False"/></WindowChrome.WindowChrome>
+        Title="Claude Proxy" Width="420" Height="480" MinWidth="360" MinHeight="320"
+        WindowStartupLocation="Manual" ResizeMode="CanResize" ShowInTaskbar="False" Topmost="True"
+        Background="@@Background@@" Foreground="@@Text@@" FontFamily="Segoe UI" FontSize="14"
+        UseLayoutRounding="True" SnapsToDevicePixels="True" TextOptions.TextFormattingMode="Display">
+ <WindowChrome.WindowChrome><WindowChrome CaptionHeight="46" ResizeBorderThickness="6" GlassFrameThickness="0,0,0,1" CornerRadius="0" UseAeroCaptionButtons="False"/></WindowChrome.WindowChrome>
  <Window.Resources>
+  <Style x:Key="ProxyFocus">
+   <Setter Property="Control.Template"><Setter.Value><ControlTemplate>
+    <Rectangle Margin="-3" RadiusX="10" RadiusY="10" Stroke="@@Accent@@" StrokeThickness="2"/>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
   <Style TargetType="ScrollBar">
    <Setter Property="Width" Value="8"/><Setter Property="Background" Value="Transparent"/>
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar">
     <Track x:Name="PART_Track" IsDirectionReversed="True" Orientation="Vertical" Minimum="{TemplateBinding Minimum}" Maximum="{TemplateBinding Maximum}" Value="{TemplateBinding Value}" ViewportSize="{TemplateBinding ViewportSize}">
      <Track.DecreaseRepeatButton><RepeatButton Command="ScrollBar.PageUpCommand" Focusable="False"><RepeatButton.Template><ControlTemplate TargetType="RepeatButton"><Border Background="Transparent"/></ControlTemplate></RepeatButton.Template></RepeatButton></Track.DecreaseRepeatButton>
-     <Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border x:Name="ThumbBorder" Background="@@Muted@@" Opacity="0.32" CornerRadius="3" Margin="2,0"/><ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="ThumbBorder" Property="Opacity" Value="0.6"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+     <Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border x:Name="ThumbBorder" Background="@@Muted@@" Opacity="0.35" CornerRadius="3" Margin="2,0"/><ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="ThumbBorder" Property="Opacity" Value="0.65"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
      <Track.IncreaseRepeatButton><RepeatButton Command="ScrollBar.PageDownCommand" Focusable="False"><RepeatButton.Template><ControlTemplate TargetType="RepeatButton"><Border Background="Transparent"/></ControlTemplate></RepeatButton.Template></RepeatButton></Track.IncreaseRepeatButton>
     </Track>
    </ControlTemplate></Setter.Value></Setter>
   </Style>
-  <Style TargetType="Button">
+  <Style x:Key="ProxyButton" TargetType="Button">
    <Setter Property="Foreground" Value="@@Text@@"/><Setter Property="Background" Value="@@Surface@@"/>
-   <Setter Property="BorderBrush" Value="@@Stroke@@"/><Setter Property="Padding" Value="14,9"/>
-   <Setter Property="Cursor" Value="Hand"/><Setter Property="FontWeight" Value="SemiBold"/>
+   <Setter Property="BorderBrush" Value="@@Stroke@@"/><Setter Property="BorderThickness" Value="1"/>
+   <Setter Property="Padding" Value="14,6"/><Setter Property="MinHeight" Value="32"/>
+   <Setter Property="FontSize" Value="13"/><Setter Property="FontWeight" Value="SemiBold"/>
+   <Setter Property="FocusVisualStyle" Value="{StaticResource ProxyFocus}"/>
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-    <Border x:Name="ButtonBorder" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="{TemplateBinding Padding}">
-     <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-    </Border>
+    <Grid>
+     <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8"/>
+     <Border x:Name="Tint" Background="{TemplateBinding Foreground}" CornerRadius="8" Opacity="0"/>
+     <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="False"/>
+    </Grid>
     <ControlTemplate.Triggers>
-     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="ButtonBorder" Property="Background" Value="@@AccentWash@@"/></Trigger>
-     <Trigger Property="IsPressed" Value="True"><Setter TargetName="ButtonBorder" Property="Opacity" Value="0.7"/></Trigger>
-     <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="ButtonBorder" Property="BorderBrush" Value="@@Accent@@"/></Trigger>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Tint" Property="Opacity" Value="0.08"/></Trigger>
+     <Trigger Property="IsPressed" Value="True"><Setter TargetName="Tint" Property="Opacity" Value="0.16"/></Trigger>
+     <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style TargetType="Button" BasedOn="{StaticResource ProxyButton}"/>
+  <Style x:Key="ProxyPrimaryButton" TargetType="Button" BasedOn="{StaticResource ProxyButton}">
+   <Setter Property="Background" Value="@@Accent@@"/><Setter Property="BorderBrush" Value="@@Accent@@"/>
+   <Setter Property="Foreground" Value="@@Background@@"/>
+  </Style>
+  <Style x:Key="ProxyIconButton" TargetType="Button" BasedOn="{StaticResource ProxyButton}">
+   <Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="Transparent"/>
+   <Setter Property="Padding" Value="0"/><Setter Property="Width" Value="34"/><Setter Property="Height" Value="30"/><Setter Property="MinHeight" Value="30"/>
+  </Style>
+  <Style x:Key="ProxyPinButton" TargetType="ToggleButton">
+   <Setter Property="Foreground" Value="@@Muted@@"/><Setter Property="Width" Value="34"/><Setter Property="Height" Value="30"/>
+   <Setter Property="FocusVisualStyle" Value="{StaticResource ProxyFocus}"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToggleButton">
+    <Grid>
+     <Border x:Name="Face" Background="Transparent" CornerRadius="6"/>
+     <Border x:Name="Tint" Background="{TemplateBinding Foreground}" CornerRadius="6" Opacity="0"/>
+     <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+    </Grid>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Tint" Property="Opacity" Value="0.08"/></Trigger>
+     <Trigger Property="IsChecked" Value="True"><Setter TargetName="Face" Property="Background" Value="@@AccentWash@@"/><Setter Property="Foreground" Value="@@Accent@@"/></Trigger>
     </ControlTemplate.Triggers>
    </ControlTemplate></Setter.Value></Setter>
   </Style>
  </Window.Resources>
- <Border BorderBrush="@@Stroke@@" BorderThickness="1" CornerRadius="14">
+ <Border x:Name="Frame" BorderBrush="@@Stroke@@" BorderThickness="1">
   <Grid>
-   <Grid.RowDefinitions><RowDefinition Height="48"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-   <Grid Margin="24,0,12,0">
-    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-     <Border Width="22" Height="22" CornerRadius="7" Background="@@Accent@@" Margin="0,0,9,0"><TextBlock Text="P" Foreground="White" FontSize="13" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
-     <TextBlock Text="CLAUDE PROXY" FontSize="11" FontWeight="SemiBold" Foreground="@@Muted@@" VerticalAlignment="Center"/>
-    </StackPanel>
-    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-     <Button x:Name="MinimizeButton" Width="36" Height="30" Padding="0" Background="Transparent" BorderBrush="Transparent" ToolTip="Minimize" AutomationProperties.Name="Minimize" WindowChrome.IsHitTestVisibleInChrome="True"><Path Data="M 0,0 L 10,0" Stroke="@@Muted@@" StrokeThickness="1.5"/></Button>
-     <Button x:Name="CloseButton" Width="36" Height="30" Padding="0" Background="Transparent" BorderBrush="Transparent" ToolTip="Close" AutomationProperties.Name="Close" WindowChrome.IsHitTestVisibleInChrome="True"><Path Data="M 0,0 L 9,9 M 9,0 L 0,9" Stroke="@@Muted@@" StrokeThickness="1.5"/></Button>
+   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+   <Grid Margin="18,8,8,6">
+    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+    <TextBlock Text="Claude Proxy" FontSize="13" FontWeight="SemiBold" Foreground="@@Muted@@" VerticalAlignment="Center"/>
+    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+     <ToggleButton x:Name="PinButton" Style="{StaticResource ProxyPinButton}" AutomationProperties.Name="Keep this window open" WindowChrome.IsHitTestVisibleInChrome="True">
+      <Path Data="M 5,1 L 9,1 L 9,2 L 8.2,2 L 8.2,6 L 10,8 L 10,9 L 7.4,9 L 7.4,13 L 7,14 L 6.6,13 L 6.6,9 L 4,9 L 4,8 L 5.8,6 L 5.8,2 L 5,2 Z" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"/>
+     </ToggleButton>
+     <Button x:Name="MinimizeButton" Style="{StaticResource ProxyIconButton}" ToolTip="Minimize" AutomationProperties.Name="Minimize" WindowChrome.IsHitTestVisibleInChrome="True" Visibility="Collapsed"><Path Data="M 0,0 L 10,0" Stroke="@@Muted@@" StrokeThickness="1.5"/></Button>
+     <Button x:Name="CloseButton" Style="{StaticResource ProxyIconButton}" ToolTip="Close" AutomationProperties.Name="Close" WindowChrome.IsHitTestVisibleInChrome="True"><Path Data="M 0,0 L 9,9 M 9,0 L 0,9" Stroke="@@Muted@@" StrokeThickness="1.5"/></Button>
     </StackPanel>
    </Grid>
-   <StackPanel Grid.Row="1" Margin="28,13,28,22">
-    <TextBlock Text="Connections" FontSize="30" FontWeight="SemiBold"/>
-    <Border Background="@@AccentWash@@" CornerRadius="12" Padding="18,16" Margin="0,15,0,0">
+   <StackPanel Grid.Row="1" Margin="16,2,16,12" MaxWidth="860">
+    <Border x:Name="Overview" Background="@@NeutralWash@@" CornerRadius="12" Padding="16,13,16,14">
      <Grid>
-      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-      <StackPanel><TextBlock x:Name="OverviewTitle" FontSize="16" FontWeight="SemiBold"/><TextBlock x:Name="OverviewDetail" Foreground="@@Muted@@" Margin="0,6,0,0" TextWrapping="Wrap"/></StackPanel>
-      <Border Grid.Column="1" Background="@@Surface@@" CornerRadius="8" Padding="12,8" Margin="16,0,0,0" VerticalAlignment="Center"><TextBlock x:Name="Count" Foreground="@@Accent@@" FontWeight="SemiBold"/></Border>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <Ellipse x:Name="OverviewDot" Width="12" Height="12" Fill="@@Muted@@" Margin="0,6,12,0" VerticalAlignment="Top"/>
+      <StackPanel Grid.Column="1">
+       <TextBlock x:Name="Summary" FontSize="17" FontWeight="SemiBold" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+       <TextBlock x:Name="SummaryDetail" Foreground="@@Muted@@" FontSize="13" Margin="0,3,0,0" TextWrapping="Wrap"/>
+      </StackPanel>
      </Grid>
     </Border>
-    <TextBlock Text="ROUTES" FontSize="10" FontWeight="SemiBold" Foreground="@@Muted@@" Margin="0,23,0,-8"/>
+    <Border x:Name="Notice" Background="@@AccentWash@@" CornerRadius="10" Padding="14,10" Margin="0,8,0,0" Visibility="Collapsed">
+     <TextBlock x:Name="NoticeText" TextWrapping="Wrap" FontSize="13"/>
+    </Border>
    </StackPanel>
-   <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="28,0,28,0">
-    <StackPanel>
-     <ListBox x:Name="Connections" SelectedValuePath="Slot" Background="Transparent" BorderThickness="0" AutomationProperties.Name="Connection routes">
-      <ListBox.ItemContainerStyle>
-       <Style TargetType="ListBoxItem">
-        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem">
-         <Border x:Name="Selection" BorderBrush="Transparent" BorderThickness="2" CornerRadius="14" Margin="0,0,0,8">
-          <ContentPresenter/>
-         </Border>
-         <ControlTemplate.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Selection" Property="BorderBrush" Value="@@Stroke@@"/></Trigger>
-          <Trigger Property="IsSelected" Value="True"><Setter TargetName="Selection" Property="BorderBrush" Value="@@Accent@@"/></Trigger>
-          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Selection" Property="BorderBrush" Value="@@Accent@@"/></Trigger>
-         </ControlTemplate.Triggers>
-        </ControlTemplate></Setter.Value></Setter>
-       </Style>
-      </ListBox.ItemContainerStyle>
-      <ListBox.ItemTemplate><DataTemplate>
-       <Border Background="@@Card@@" BorderBrush="@@Stroke@@" BorderThickness="1" CornerRadius="12" Padding="17,12">
-        <Grid>
-         <Grid.ColumnDefinitions><ColumnDefinition Width="48"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-         <Border Background="@@AccentWash@@" CornerRadius="10" Width="38" Height="38" VerticalAlignment="Top">
-          <TextBlock Text="{Binding Monogram}" Foreground="@@Accent@@" FontSize="12" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-         </Border>
-         <StackPanel Grid.Column="1">
-          <StackPanel Orientation="Horizontal"><TextBlock Text="{Binding Name}" FontSize="15" FontWeight="SemiBold"/><TextBlock Text="{Binding Route}" Foreground="@@Muted@@" Margin="10,3,0,0" FontSize="11"/></StackPanel>
-          <WrapPanel Margin="0,9,0,0">
-           <StackPanel Orientation="Horizontal" Margin="0,0,16,0"><Ellipse Fill="{Binding ClaudeBrush}" Width="6" Height="6" Margin="0,0,5,0"/><TextBlock Text="Claude" Foreground="@@Muted@@" FontSize="11"/><TextBlock Text="{Binding Claude}" Foreground="{Binding ClaudeBrush}" Margin="5,0,0,0" FontSize="11"/></StackPanel>
-           <StackPanel Orientation="Horizontal"><Ellipse Fill="{Binding CodexBrush}" Width="6" Height="6" Margin="0,0,5,0"/><TextBlock Text="Codex" Foreground="@@Muted@@" FontSize="11"/><TextBlock Text="{Binding Codex}" Foreground="{Binding CodexBrush}" Margin="5,0,0,0" FontSize="11"/></StackPanel>
-          </WrapPanel>
-          <TextBlock Text="{Binding Ports}" Foreground="@@Muted@@" FontSize="10" Margin="0,9,0,0"/>
-         </StackPanel>
-         <Border Grid.Column="2" Background="{Binding StatusBackground}" CornerRadius="8" Padding="9,5" VerticalAlignment="Top" Margin="10,0,0,0"><TextBlock Text="{Binding Status}" Foreground="{Binding StatusBrush}" FontSize="10" FontWeight="SemiBold"/></Border>
-        </Grid>
-       </Border>
-      </DataTemplate></ListBox.ItemTemplate>
-     </ListBox>
-     <TextBlock x:Name="Empty" Text="No routes are available." Foreground="@@Muted@@" TextWrapping="Wrap" Margin="0,12,0,24"/>
-    </StackPanel>
+   <ScrollViewer x:Name="Scroller" Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" CanContentScroll="False" Focusable="False" PanningMode="VerticalOnly" AutomationProperties.Name="Connections">
+    <ScrollViewer.Template><ControlTemplate TargetType="ScrollViewer">
+     <Grid Background="Transparent">
+      <ScrollContentPresenter x:Name="PART_ScrollContentPresenter" CanContentScroll="{TemplateBinding CanContentScroll}" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" Margin="{TemplateBinding Padding}"/>
+      <ScrollBar x:Name="PART_VerticalScrollBar" Orientation="Vertical" HorizontalAlignment="Right" Cursor="Arrow" Minimum="0" Maximum="{TemplateBinding ScrollableHeight}" ViewportSize="{TemplateBinding ViewportHeight}" Value="{Binding VerticalOffset, Mode=OneWay, RelativeSource={RelativeSource TemplatedParent}}" Visibility="{TemplateBinding ComputedVerticalScrollBarVisibility}"/>
+     </Grid>
+    </ControlTemplate></ScrollViewer.Template>
+    <StackPanel x:Name="RowsPanel" Margin="16,0,16,4" MaxWidth="860"/>
    </ScrollViewer>
-   <Border Grid.Row="3" BorderBrush="@@Stroke@@" BorderThickness="0,1,0,0" Padding="28,16,28,18" Margin="0,12,0,0">
+   <Border x:Name="Empty" Grid.Row="2" Background="@@Card@@" BorderBrush="@@Stroke@@" BorderThickness="1" CornerRadius="12" Padding="18,16" Margin="16,0,16,12" MaxWidth="860" VerticalAlignment="Top" Visibility="Collapsed">
     <StackPanel>
-     <TextBlock x:Name="ActionMessage" Foreground="@@Muted@@" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" Margin="0,0,0,10"/>
-     <DockPanel x:Name="ActionButtons">
+     <TextBlock x:Name="EmptyTitle" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"/>
+     <TextBlock x:Name="EmptyDetail" Foreground="@@Muted@@" FontSize="13" TextWrapping="Wrap" Margin="0,5,0,12"/>
+     <Button x:Name="EmptyButton" Content="Copy command" HorizontalAlignment="Left"/>
+    </StackPanel>
+   </Border>
+   <Border Grid.Row="3" BorderBrush="@@Stroke@@" BorderThickness="0,1,0,0" Padding="16,10,16,12">
+    <StackPanel MaxWidth="860">
+     <TextBlock x:Name="FooterMessage" FontSize="13" TextWrapping="Wrap" Margin="0,0,0,8" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
+     <DockPanel x:Name="FooterActions" LastChildFill="False">
+      <Button x:Name="ReconnectAllButton" Content="Reconnect all" DockPanel.Dock="Left"/>
       <Button x:Name="LogsButton" Content="Open logs" DockPanel.Dock="Right"/>
-      <StackPanel Orientation="Horizontal">
-       <Button x:Name="ConnectButton" Content="Connect" Background="@@AccentWash@@" Foreground="@@Accent@@" Margin="0,0,8,0"/>
-       <Button x:Name="ReconnectButton" Content="Reconnect" Margin="0,0,8,0"/>
-       <Button x:Name="DisconnectButton" Content="Disconnect"/>
-      </StackPanel>
      </DockPanel>
-     <StackPanel x:Name="ConfirmationButtons" Orientation="Horizontal" Visibility="Collapsed">
-      <Button x:Name="ConfirmButton" Background="@@AccentWash@@" Foreground="@@Accent@@" Margin="0,0,8,0"/>
-      <Button x:Name="CancelButton" Content="Cancel"/>
+     <StackPanel x:Name="FooterConfirm" Visibility="Collapsed">
+      <TextBlock x:Name="FooterConfirmText" TextWrapping="Wrap" FontSize="13"/>
+      <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+       <Button x:Name="FooterYes" Content="Reconnect all" Style="{StaticResource ProxyPrimaryButton}" Margin="0,0,8,0"/>
+       <Button x:Name="FooterNo" Content="Cancel"/>
+      </StackPanel>
      </StackPanel>
-     <TextBlock x:Name="Updated" Foreground="@@Muted@@" FontSize="10" Margin="0,9,0,0"/>
     </StackPanel>
    </Border>
   </Grid>
  </Border>
 </Window>
 '@
-    $brushes=@(foreach ($key in $palette.Keys) {
-        $xaml=$xaml.Replace("@@$key@@","{DynamicResource Proxy$key}")
-        '<SolidColorBrush x:Key="Proxy'+$key+'" Color="'+$palette[$key]+'"/>'
-    }) -join "`n"
-    $xaml=$xaml.Replace('<Window.Resources>',"<Window.Resources>`n$brushes")
+    $xaml=ConvertTo-RecoveryXaml $xaml $palette 'Window.Resources'
     $reader=New-Object Xml.XmlNodeReader ([xml]$xaml)
     try {$window=[Windows.Markup.XamlReader]::Load($reader)} finally {$reader.Close()}
     [Windows.Forms.Integration.ElementHost]::EnableModelessKeyboardInterop($window)
-    $window.Height=[Math]::Min(780,[Windows.SystemParameters]::WorkArea.Height-70)
-    $view=@{Window=$window;Palette=$palette;Theme=$Theme;Signature='';Closed=$false;CanManage=$true;Busy=$false;ActionNote=''}
-    foreach ($name in @('Connections','OverviewTitle','OverviewDetail','Count','Updated','Empty','LogsButton','MinimizeButton','CloseButton','ConnectButton','ReconnectButton','DisconnectButton','ActionMessage','ActionButtons','ConfirmationButtons','ConfirmButton','CancelButton')) {$view[$name]=$window.FindName($name)}
-    $view.CloseButton.add_Click({$view.Window.Close()}.GetNewClosure())
-    $view.MinimizeButton.add_Click({$view.Window.WindowState='Minimized'}.GetNewClosure())
+    $view=@{Window=$window;Palette=$palette;Theme=$Theme;CanManage=$true;Pinned=$false;Wide=$false
+        Rows=@{};Order=@();Connections=@();Requests=(New-Object Collections.Queue);Jobs=(New-Object Collections.ArrayList)
+        Task=$null;AskingAll=$false;Message='';MessageUntil=[datetime]::MinValue;LayoutDirty=$false;Refresh=$false
+        Saved=@{Width=0.0;Height=0.0;Left=$null;Top=$null;Pinned=$false};Applied=$null
+        ShownAt=[datetime]::MinValue;HiddenAt=[datetime]::MinValue;HiddenBy='';Exiting=$false;Closed=$false
+        Animate=[bool][Windows.SystemParameters]::ClientAreaAnimation;Banner=''}
+    foreach ($name in @('Frame','Overview','OverviewDot','Summary','SummaryDetail','PinButton','MinimizeButton','CloseButton','Notice','NoticeText','Scroller','RowsPanel','Empty','EmptyTitle','EmptyDetail','EmptyButton','FooterMessage','FooterActions','ReconnectAllButton','LogsButton','FooterConfirm','FooterConfirmText','FooterYes','FooterNo')) {$view[$name]=$window.FindName($name)}
+    # Handlers only record what was asked; Step-RecoveryPanel acts on it.
+    $view.CloseButton.add_Click({$view.Requests.Enqueue(@{Kind='hide'})}.GetNewClosure())
+    $view.MinimizeButton.add_Click({$view.Window.WindowState=[Windows.WindowState]::Minimized}.GetNewClosure())
+    $view.PinButton.add_Click({$view.Requests.Enqueue(@{Kind='pin'})}.GetNewClosure())
+    $view.LogsButton.add_Click({$view.Requests.Enqueue(@{Kind='logs'})}.GetNewClosure())
+    $view.ReconnectAllButton.add_Click({$view.Requests.Enqueue(@{Kind='reconnect-all'})}.GetNewClosure())
+    $view.FooterYes.add_Click({$view.Requests.Enqueue(@{Kind='confirm-all'})}.GetNewClosure())
+    $view.FooterNo.add_Click({$view.Requests.Enqueue(@{Kind='cancel-all'})}.GetNewClosure())
+    $view.EmptyButton.add_Click({$view.Requests.Enqueue(@{Kind='copy-command'})}.GetNewClosure())
+    $window.add_PreviewKeyDown({
+        param($sender,$e)
+        if ($e.Key -eq [Windows.Input.Key]::Escape) {$view.Requests.Enqueue(@{Kind='escape'});$e.Handled=$true}
+    }.GetNewClosure())
+    $window.add_Deactivated({$view.Requests.Enqueue(@{Kind='deactivated'})}.GetNewClosure())
+    $window.add_SizeChanged({$view.LayoutDirty=$true}.GetNewClosure())
+    $window.add_StateChanged({
+        # A maximized borderless window extends past the screen edge by its frame.
+        $inset=if ($view.Window.WindowState -eq [Windows.WindowState]::Maximized) {7} else {0}
+        $view.Frame.Margin=New-Object Windows.Thickness $inset
+    }.GetNewClosure())
     $window.add_Closed({$view.Closed=$true}.GetNewClosure())
+    # Wheel and touchpad input glide to their target instead of jumping a
+    # notch at a time. The list scrolls by pixel, never by whole row.
+    $scroll=@{Viewer=$view.Scroller;Target=0.0;Current=0.0;Animate=$view.Animate
+        Timer=(New-Object Windows.Threading.DispatcherTimer ([Windows.Threading.DispatcherPriority]::Render))}
+    $scroll.Timer.Interval=[TimeSpan]::FromMilliseconds(15)
+    $scroll.Timer.add_Tick({
+        $limit=$scroll.Viewer.ScrollableHeight
+        $scroll.Target=[Math]::Max(0.0,[Math]::Min($limit,$scroll.Target))
+        $gap=$scroll.Target-$scroll.Current
+        if ([Math]::Abs($gap) -lt 0.5) {$scroll.Current=$scroll.Target;$scroll.Timer.Stop()}
+        else {$scroll.Current+=$gap*0.3}
+        $scroll.Viewer.ScrollToVerticalOffset($scroll.Current)
+    }.GetNewClosure())
+    $view.Scroller.add_PreviewMouseWheel({
+        param($sender,$e)
+        $limit=$scroll.Viewer.ScrollableHeight
+        if ($limit -le 0) {return}
+        if (-not $scroll.Timer.IsEnabled) {$scroll.Current=$scroll.Viewer.VerticalOffset;$scroll.Target=$scroll.Current}
+        $scroll.Target=[Math]::Max(0.0,[Math]::Min($limit,$scroll.Target-($e.Delta*0.6)))
+        $e.Handled=$true
+        if ($scroll.Animate) {$scroll.Timer.Start()}
+        else {$scroll.Current=$scroll.Target;$scroll.Viewer.ScrollToVerticalOffset($scroll.Target)}
+    }.GetNewClosure())
+    $view.Scroll=$scroll
     return $view
 }
-function Update-RecoveryStatusActions {
+function New-RecoveryStatusRow {
+    param($View,[string]$Slot)
+    $xaml=@'
+<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Background="@@Card@@" BorderBrush="@@Stroke@@" BorderThickness="1" CornerRadius="12" Padding="16,13,16,14" Margin="0,0,0,8">
+ <Grid>
+  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <TextBlock x:Name="Title" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+  <Border x:Name="Badge" Grid.Column="1" Background="@@GreenWash@@" CornerRadius="10" Padding="9,4,10,4" Margin="10,0,0,0" HorizontalAlignment="Right" VerticalAlignment="Center">
+   <StackPanel Orientation="Horizontal">
+    <Grid Width="12" Height="12" Margin="0,0,6,0" VerticalAlignment="Center">
+     <Ellipse x:Name="DotOn" Width="8" Height="8" Fill="@@Green@@"/>
+     <Ellipse x:Name="DotOff" Width="8" Height="8" Stroke="@@Muted@@" StrokeThickness="1.5" Visibility="Collapsed"/>
+     <Path x:Name="DotProblem" Data="M 6,1 L 11.5,11 L 0.5,11 Z" Fill="@@Red@@" Visibility="Collapsed"/>
+     <Path x:Name="DotBusy" Width="12" Height="12" Data="M 6,1.5 A 4.5,4.5 0 1 1 1.5,6" Stroke="@@Amber@@" StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round" RenderTransformOrigin="0.5,0.5" Visibility="Collapsed">
+      <Path.RenderTransform><RotateTransform/></Path.RenderTransform>
+     </Path>
+    </Grid>
+    <TextBlock x:Name="BadgeText" FontSize="12" FontWeight="SemiBold" Foreground="@@Green@@" VerticalAlignment="Center"/>
+   </StackPanel>
+  </Border>
+  <WrapPanel x:Name="Info" Grid.Row="1" Grid.ColumnSpan="2" Margin="0,7,0,0" VerticalAlignment="Center">
+   <StackPanel Orientation="Horizontal" Margin="0,2,18,0">
+    <Ellipse x:Name="ClaudeDot" Width="7" Height="7" Margin="0,1,6,0" VerticalAlignment="Center" Fill="@@Muted@@"/>
+    <TextBlock Text="Claude" Foreground="@@Muted@@" FontSize="13"/>
+    <TextBlock x:Name="Claude" FontSize="13" Margin="5,0,0,0"/>
+   </StackPanel>
+   <StackPanel Orientation="Horizontal" Margin="0,2,18,0">
+    <Ellipse x:Name="CodexDot" Width="7" Height="7" Margin="0,1,6,0" VerticalAlignment="Center" Fill="@@Muted@@"/>
+    <TextBlock Text="Codex" Foreground="@@Muted@@" FontSize="13"/>
+    <TextBlock x:Name="Codex" FontSize="13" Margin="5,0,0,0"/>
+   </StackPanel>
+   <TextBlock x:Name="Ports" Foreground="@@Muted@@" FontSize="13" Margin="0,2,0,0" Visibility="Collapsed"/>
+  </WrapPanel>
+  <TextBlock x:Name="Status" Grid.Row="2" Grid.ColumnSpan="2" FontSize="13" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed"/>
+  <Grid x:Name="Actions" Grid.Row="3" Grid.ColumnSpan="2" Margin="0,12,0,0">
+   <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+   <Button x:Name="Primary" Content="Disconnect" Margin="0,0,8,0"/>
+   <Button x:Name="Reconnect" Grid.Column="1" Content="Reconnect"/>
+   <Button x:Name="More" Grid.Column="3" Padding="0" Width="38" Margin="8,0,0,0" ToolTip="More actions" AutomationProperties.Name="More actions">
+    <StackPanel Orientation="Horizontal">
+     <Ellipse Width="3" Height="3" Margin="1.5,0" Fill="@@Muted@@"/><Ellipse Width="3" Height="3" Margin="1.5,0" Fill="@@Muted@@"/><Ellipse Width="3" Height="3" Margin="1.5,0" Fill="@@Muted@@"/>
+    </StackPanel>
+   </Button>
+  </Grid>
+  <Border x:Name="ConfirmPanel" Grid.Row="4" Grid.ColumnSpan="2" Background="@@AccentWash@@" CornerRadius="10" Padding="14,12" Margin="0,12,0,0" Visibility="Collapsed">
+   <StackPanel>
+    <TextBlock x:Name="ConfirmText" TextWrapping="Wrap" FontSize="13"/>
+    <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+     <Button x:Name="ConfirmYes" Style="{DynamicResource ProxyPrimaryButton}" Margin="0,0,8,0"/>
+     <Button x:Name="ConfirmNo" Content="Cancel"/>
+    </StackPanel>
+   </StackPanel>
+  </Border>
+ </Grid>
+</Border>
+'@
+    foreach ($key in $View.Palette.Keys) {$xaml=$xaml.Replace("@@$key@@","{DynamicResource Proxy$key}")}
+    $root=[Windows.Markup.XamlReader]::Parse($xaml)
+    $row=@{Root=$root;Slot=$Slot;Data=$null;Busy='';Asking='';Error='';ErrorUntil=[datetime]::MinValue;Note='';NoteUntil=[datetime]::MinValue;Spinning=$false;Emphasis=$null;Wide=$null}
+    foreach ($name in @('Title','Badge','BadgeText','DotOn','DotOff','DotProblem','DotBusy','Info','Claude','ClaudeDot','Codex','CodexDot','Ports','Status','Actions','Primary','Reconnect','More','ConfirmPanel','ConfirmText','ConfirmYes','ConfirmNo')) {$row[$name]=$root.FindName($name)}
+    $row.Primary.add_Click({$View.Requests.Enqueue(@{Kind='toggle';Slot=$Slot})}.GetNewClosure())
+    $row.Reconnect.add_Click({$View.Requests.Enqueue(@{Kind='reconnect';Slot=$Slot})}.GetNewClosure())
+    $row.More.add_Click({$View.Requests.Enqueue(@{Kind='more';Slot=$Slot})}.GetNewClosure())
+    $row.ConfirmYes.add_Click({$View.Requests.Enqueue(@{Kind='confirm';Slot=$Slot})}.GetNewClosure())
+    $row.ConfirmNo.add_Click({$View.Requests.Enqueue(@{Kind='cancel';Slot=$Slot})}.GetNewClosure())
+    return $row
+}
+function Update-RecoveryStatusRow {
+    param($View,$Row)
+    $data=$Row.Data
+    if (-not $data) {return}
+    $name=[string]$data.Name
+    $on=$data.Status -ne 'Off'
+    $busy=[string]$Row.Busy
+    $wide=[bool]$View.Wide
+    $manage=[bool]$View.CanManage
+    $asking=[string]$Row.Asking
+    # One badge per connection says what it is doing, by shape, word and colour.
+    $kind='busy';$tone='Amber';$label='Reconnecting'
+    if ($busy -eq 'connect') {$tone='Accent';$label='Connecting...'}
+    elseif ($busy -eq 'reconnect') {$tone='Accent';$label='Reconnecting...'}
+    elseif ($busy) {$tone='Accent';$label='Disconnecting...'}
+    elseif ($data.Status -eq 'Problem') {$kind='problem';$tone='Red';$label='Problem'}
+    elseif ($Row.Error) {$kind='problem';$tone='Red';$label='Failed'}
+    elseif ($data.Status -eq 'Connected') {$kind='on';$tone='Green';$label='Connected'}
+    elseif ($data.Status -eq 'Off') {$kind='off';$tone='Neutral';$label='Off'}
+    elseif ($data.Status -eq 'Connecting') {$label='Connecting'}
+    $ink=if ($tone -eq 'Neutral') {'ProxyMuted'} else {"Proxy$tone"}
+    $Row.Badge.SetResourceReference([Windows.Controls.Border]::BackgroundProperty,"Proxy$($tone)Wash")
+    $Row.BadgeText.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty,$ink)
+    $Row.BadgeText.Text=$label
+    $Row.Root.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty,$(if ($kind -eq 'problem') {'ProxyRed'} else {'ProxyStroke'}))
+    $Row.DotOn.Visibility=if ($kind -eq 'on') {'Visible'} else {'Collapsed'}
+    $Row.DotOff.Visibility=if ($kind -eq 'off') {'Visible'} else {'Collapsed'}
+    $Row.DotProblem.Visibility=if ($kind -eq 'problem') {'Visible'} else {'Collapsed'}
+    $Row.DotBusy.Visibility=if ($kind -eq 'busy') {'Visible'} else {'Collapsed'}
+    $Row.DotBusy.SetResourceReference([Windows.Shapes.Shape]::StrokeProperty,$ink)
+    if (($kind -eq 'busy') -ne $Row.Spinning) {
+        $Row.Spinning=($kind -eq 'busy')
+        $turn=$null
+        if ($Row.Spinning -and $View.Animate) {
+            $turn=New-Object Windows.Media.Animation.DoubleAnimation(0.0,360.0,(New-Object Windows.Duration([TimeSpan]::FromSeconds(1.1))))
+            $turn.RepeatBehavior=[Windows.Media.Animation.RepeatBehavior]::Forever
+        }
+        try {$Row.DotBusy.RenderTransform.BeginAnimation([Windows.Media.RotateTransform]::AngleProperty,$turn)} catch { }
+    }
+    # The line under the name appears only when it adds to the badge: the cause
+    # of a problem, which side is reconnecting, or the result of an action.
+    $text='';$shade='Muted'
+    if ($busy) { }
+    elseif ($Row.Error) {$text=[string]$Row.Error;$shade='Red'}
+    elseif ($Row.Note -and [datetime]::UtcNow -lt $Row.NoteUntil) {$text=[string]$Row.Note}
+    else {
+        $text=Get-RecoveryStatusText $data
+        if ($text -in @('Connected','Off','Connecting...','Reconnecting')) {$text=''}
+        if ($data.Status -eq 'Problem') {$shade='Red'} elseif ($data.Status -eq 'Reconnecting') {$shade='Amber'}
+    }
+    $Row.Title.Text=$name
+    foreach ($provider in @('Claude','Codex')) {
+        $value=[string]$data.$provider
+        $paint=switch ($value) {'Connected' {'ProxyGreen'} 'Reconnecting' {'ProxyAmber'} 'Connecting' {'ProxyAmber'} 'Problem' {'ProxyRed'} default {'ProxyMuted'}}
+        $Row[$provider].Text=$value
+        $Row[$provider].SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty,$paint)
+        $Row["$($provider)Dot"].SetResourceReference([Windows.Shapes.Shape]::FillProperty,$paint)
+    }
+    $Row.Ports.Text=if ($data.HTTP) {"HTTP $($data.HTTP) / SOCKS $($data.SOCKS)"} else {''}
+    $Row.Ports.Visibility=if ($wide -and $data.HTTP) {'Visible'} else {'Collapsed'}
+    $Row.Info.Visibility=if ($on) {'Visible'} else {'Collapsed'}
+    if ($asking) {
+        $n=if ($null -ne $data.Sessions) {[int]$data.Sessions} else {-1}
+        $impact=if ($n -eq 0) {'No Claude or Codex session is using it right now.'}
+            elseif ($asking -eq 'disconnect') {
+                if ($n -gt 1) {"$n open sessions will lose their connection."} elseif ($n -eq 1) {'1 open session will lose its connection.'} else {'Apps using it will lose their connection.'}
+            } else {
+                if ($n -gt 1) {"$n open sessions will pause until it is back."} elseif ($n -eq 1) {'1 open session will pause until it is back.'} else {'Apps using it will pause until it is back.'}
+            }
+        $verb=if ($asking -eq 'disconnect') {'Disconnect'} else {'Reconnect'}
+        $Row.ConfirmText.Text="$verb $($name)? $impact"
+        $Row.ConfirmYes.Content=$verb
+    }
+    $Row.ConfirmPanel.Visibility=if ($asking) {'Visible'} else {'Collapsed'}
+    $Row.Status.Text=$text
+    $Row.Status.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty,"Proxy$shade")
+    $Row.Status.Visibility=if ($text -and -not $asking) {'Visible'} else {'Collapsed'}
+    # Every action is a labelled button on the card. The one that fixes the
+    # card's current state is filled: Connect when off, Reconnect on a problem.
+    $act=if ($on) {'Disconnect'} else {'Connect'}
+    $emphasis=if (-not $on) {'connect'} elseif ($kind -eq 'problem') {'reconnect'} else {''}
+    if ($Row.Emphasis -ne $emphasis) {
+        $Row.Emphasis=$emphasis
+        $Row.Primary.SetResourceReference([Windows.FrameworkElement]::StyleProperty,$(if ($emphasis -eq 'connect') {'ProxyPrimaryButton'} else {'ProxyButton'}))
+        $Row.Reconnect.SetResourceReference([Windows.FrameworkElement]::StyleProperty,$(if ($emphasis -eq 'reconnect') {'ProxyPrimaryButton'} else {'ProxyButton'}))
+    }
+    $Row.Primary.Content=$act
+    $Row.Primary.IsEnabled=-not $busy
+    $Row.Reconnect.IsEnabled=-not $busy
+    $Row.Reconnect.Visibility=if ($on) {'Visible'} else {'Collapsed'}
+    $Row.Actions.Visibility=if ($manage -and -not $asking) {'Visible'} else {'Collapsed'}
+    # A wide card puts its actions beside the details instead of under them.
+    if ($Row.Wide -ne $wide) {
+        $Row.Wide=$wide
+        [Windows.Controls.Grid]::SetRow($Row.Actions,$(if ($wide) {1} else {3}))
+        [Windows.Controls.Grid]::SetColumn($Row.Actions,$(if ($wide) {1} else {0}))
+        [Windows.Controls.Grid]::SetColumnSpan($Row.Actions,$(if ($wide) {1} else {2}))
+        [Windows.Controls.Grid]::SetColumnSpan($Row.Info,$(if ($wide) {1} else {2}))
+        if ($wide) {
+            $Row.Actions.Margin=New-Object Windows.Thickness 16,8,0,0
+            $Row.Actions.HorizontalAlignment=[Windows.HorizontalAlignment]::Right
+        } else {
+            $Row.Actions.Margin=New-Object Windows.Thickness 0,12,0,0
+            $Row.Actions.HorizontalAlignment=[Windows.HorizontalAlignment]::Stretch
+        }
+    }
+    $state=if ($text) {"$label. $text"} else {$label}
+    [Windows.Automation.AutomationProperties]::SetName($Row.Primary,"$act $name")
+    [Windows.Automation.AutomationProperties]::SetHelpText($Row.Primary,$state)
+    [Windows.Automation.AutomationProperties]::SetName($Row.Reconnect,"Reconnect $name")
+    [Windows.Automation.AutomationProperties]::SetName($Row.More,"More actions for $name")
+}
+function Update-RecoveryStatusFooter {
     param($View)
-    $route=$View.Connections.SelectedItem
-    $confirmation=$View.Confirmation
-    $available=$route -and $View.CanManage -and -not $View.Busy
-    $isOpen=$route -and $route.Status -ne 'Disconnected'
-    $View.ConnectButton.IsEnabled=($available -and -not $isOpen)
-    $View.ReconnectButton.IsEnabled=($available -and $isOpen)
-    $View.DisconnectButton.IsEnabled=($available -and $isOpen)
-    $View.ConnectButton.Visibility=if ($isOpen) {'Collapsed'} else {'Visible'}
-    $View.ReconnectButton.Visibility=if ($isOpen) {'Visible'} else {'Collapsed'}
-    $View.DisconnectButton.Visibility=if ($isOpen) {'Visible'} else {'Collapsed'}
-    $View.ActionButtons.Visibility=if ($confirmation) {'Collapsed'} else {'Visible'}
-    $View.ConfirmationButtons.Visibility=if ($confirmation) {'Visible'} else {'Collapsed'}
-    $View.Connections.IsEnabled=-not $confirmation
-    if ($confirmation) {$View.ConfirmButton.Content=$confirmation.Name}
-    $View.ActionMessage.Text=if ($confirmation) {"$($confirmation.Name) $($confirmation.Route.Name) ($($confirmation.Route.Route))? Apps using this route may lose their connection."}
-        elseif ($View.ActionNote) {$View.ActionNote}
-        elseif (-not $View.CanManage) {'This PC uses a shared proxy managed by its administrator.'}
-        elseif ($route) {"Selected: $($route.Name) ($($route.Route))"} else {'Select a route to manage it.'}
+    $onCount=@($View.Connections | Where-Object {$_ -and $_.Status -ne 'Off'}).Count
+    if (-not $onCount) {$View.AskingAll=$false}
+    $asking=[bool]$View.AskingAll
+    $View.FooterActions.Visibility=if ($asking) {'Collapsed'} else {'Visible'}
+    $View.FooterConfirm.Visibility=if ($asking) {'Visible'} else {'Collapsed'}
+    $View.ReconnectAllButton.Visibility=if ($View.CanManage) {'Visible'} else {'Hidden'}
+    $View.ReconnectAllButton.IsEnabled=($onCount -gt 0 -and -not $View.Task -and -not $View.Jobs.Count)
+    $what=if ($onCount -eq 1) {'the connection'} else {"all $onCount connections"}
+    $View.FooterConfirmText.Text="Reconnect $($what)? Open sessions pause until each one is back."
+    if ($View.Message -and [datetime]::UtcNow -ge $View.MessageUntil) {$View.Message=''}
+    $View.FooterMessage.Text=[string]$View.Message
+    $View.FooterMessage.Visibility=if ($View.Message) {'Visible'} else {'Collapsed'}
+}
+# Narrow stacks each card's actions under its details; from 560 px they sit
+# beside them and the card also shows the ports.
+function Set-RecoveryStatusLayout {
+    param($View,[double]$Width=0)
+    if ($Width -le 0) {$Width=if ($View.Window.ActualWidth -gt 0) {$View.Window.ActualWidth} else {$View.Window.Width}}
+    $wide=$Width -ge 560
+    if ($wide -eq $View.Wide) {return}
+    $View.Wide=$wide
+    foreach ($row in @($View.Rows.Values)) {Update-RecoveryStatusRow $View $row}
+    Update-RecoveryStatusFooter $View
 }
 function Update-RecoveryStatusView {
     param($View,[object[]]$Connections)
@@ -964,78 +1316,181 @@ function Update-RecoveryStatusView {
     if ($palette.Background -ne $View.Palette.Background) {
         $converter=New-Object Windows.Media.BrushConverter
         foreach ($key in $palette.Keys) {$View.Window.Resources["Proxy$key"]=$converter.ConvertFromString($palette[$key])}
-        $View.Palette=$palette;$View.Signature=''
+        $View.Palette=$palette
     }
-    $rows=@($Connections);$online=@($rows|Where-Object {$_.Status -eq 'Connected'}).Count
-    $active=@($rows|Where-Object {$_.Status -ne 'Disconnected'}).Count
-    $attention=$active-$online
-    $View.OverviewTitle.Text=if (-not $active) {'No active connections'} elseif (-not $attention) {'All connections are online'} elseif ($attention -eq 1) {'1 connection needs attention'} else {"$attention connections need attention"}
-    $View.OverviewDetail.Text=if (-not $View.CanManage) {'Your administrator manages the shared proxy.'}
-        elseif ($active) {'Automatic recovery is on for active routes.'} else {'Select a route and click Connect to get started.'}
-    $View.Count.Text="$online online"
-    $View.Updated.Text='Updated '+(Get-Date -Format 'HH:mm:ss')
-    $View.Empty.Visibility=if ($rows.Count) {'Collapsed'} else {'Visible'}
-    $signature=ConvertTo-Json -InputObject $rows -Compress
-    if ($View.Signature -ne $signature) {
-        $p=$View.Palette
-        $selection=$View.Connections.SelectedValue
-        $display=@(foreach ($row in $rows) {
-            $healthy=$row.Status -eq 'Connected';$neutral=$row.Status -in @('Checking','Disconnected')
-            [pscustomobject]@{Slot=$row.Slot;Name=$row.Name;Route=$row.Route;Claude=$row.Claude;Codex=$row.Codex;Status=$row.Status
-                OwnerId=$row.OwnerId;OwnerStarted=$row.OwnerStarted
-                Monogram=$(if ($row.Slot -eq 'main') {'DF'} else {$row.Name.Substring(0,[Math]::Min(3,$row.Name.Length))})
-                Ports=$(if ($row.HTTP) {"HTTP $($row.HTTP)   /   SOCKS $($row.SOCKS)"})
-                ClaudeBrush=$(if ($row.Claude -eq 'Online') {$p.Green} elseif ($row.Claude -in @('Checking','Offline')) {$p.Muted} else {$p.Amber})
-                CodexBrush=$(if ($row.Codex -eq 'Online') {$p.Green} elseif ($row.Codex -in @('Checking','Offline')) {$p.Muted} else {$p.Amber})
-                StatusBrush=$(if ($healthy) {$p.Green} elseif ($neutral) {$p.Muted} else {$p.Amber})
-                StatusBackground=$(if ($healthy) {$p.GreenWash} elseif ($neutral) {$p.NeutralWash} else {$p.AmberWash})}
-        })
-        $View.Connections.ItemsSource=$display
-        if ($selection) {$View.Connections.SelectedValue=$selection}
-        if ($View.Connections.SelectedIndex -lt 0 -and $display.Count) {$View.Connections.SelectedIndex=0}
-        $View.Signature=$signature
+    $rows=@($Connections | Where-Object {$_ -and $_.Slot})
+    $View.Connections=$rows
+    $order=@($rows | ForEach-Object {[string]$_.Slot})
+    foreach ($slot in @($View.Rows.Keys)) {
+        if ($order -notcontains $slot) {$View.Rows.Remove($slot)}
     }
-    Update-RecoveryStatusActions $View
+    foreach ($data in $rows) {
+        $slot=[string]$data.Slot
+        $row=$View.Rows[$slot]
+        if (-not $row) {$row=New-RecoveryStatusRow $View $slot;$View.Rows[$slot]=$row}
+        $row.Data=$data
+        if ($data.Status -eq 'Off') {$row.Asking=''}
+        Update-RecoveryStatusRow $View $row
+    }
+    # Rows are updated in place, so the list keeps its scroll position and focus.
+    if (($order -join '|') -ne ($View.Order -join '|')) {
+        $View.RowsPanel.Children.Clear()
+        foreach ($slot in $order) {$null=$View.RowsPanel.Children.Add($View.Rows[$slot].Root)}
+        $View.Order=$order
+    }
+    $summary=Get-RecoveryTraySummary $rows
+    $View.Summary.Text=$summary.Text
+    $tone=switch ($summary.State) {'connected' {'Green'} 'reconnecting' {'Amber'} 'problem' {'Red'} default {'Neutral'}}
+    $View.Overview.SetResourceReference([Windows.Controls.Border]::BackgroundProperty,"Proxy$($tone)Wash")
+    $View.OverviewDot.SetResourceReference([Windows.Shapes.Shape]::FillProperty,$(if ($tone -eq 'Neutral') {'ProxyMuted'} else {"Proxy$tone"}))
+    $detail=switch ($summary.State) {
+        'connected' {'A dropped connection reconnects automatically.'}
+        'reconnecting' {'Reconnecting automatically. Nothing to do yet.'}
+        'problem' {'See the connection marked Problem below.'}
+        default {if ($rows.Count -and $View.CanManage) {'Choose Connect on a connection below.'} else {''}}
+    }
+    $View.SummaryDetail.Text=[string]$detail
+    $View.SummaryDetail.Visibility=if ($detail) {'Visible'} else {'Collapsed'}
+    if ($rows.Count) {
+        $View.Empty.Visibility='Collapsed';$View.Scroller.Visibility='Visible'
+    } else {
+        $View.Scroller.Visibility='Collapsed';$View.Empty.Visibility='Visible'
+        if ($View.CanManage) {
+            $View.EmptyTitle.Text='No connections set up yet'
+            $View.EmptyDetail.Text='Run  proxy-nodes -refresh  in PowerShell to add them.'
+            $View.EmptyButton.Visibility='Visible'
+        } else {
+            $View.EmptyTitle.Text='No connection is running'
+            $View.EmptyDetail.Text='Your administrator manages the shared proxy on this PC.'
+            $View.EmptyButton.Visibility='Collapsed'
+        }
+    }
+    $note=if ($View.Banner) {[string]$View.Banner}
+        elseif (-not $View.CanManage) {'Managed by your administrator. You can see the status here but not change it.'} else {''}
+    $View.NoticeText.Text=$note
+    $View.Notice.Visibility=if ($note) {'Visible'} else {'Collapsed'}
+    Set-RecoveryStatusLayout $View
+    Update-RecoveryStatusFooter $View
 }
-function New-RecoveryTrayMenu {
-    param([string]$Theme='system')
+function New-RecoveryMenu {
+    param([object[]]$Items,[string]$Theme='system')
     Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase -ErrorAction Stop
-    $palette=Get-RecoveryDesktopPalette $Theme
     $xaml=@'
 <ContextMenu xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Placement="MousePoint"
- FontFamily="Segoe UI" FontSize="13" MinWidth="234" HasDropShadow="True"
- Background="@Surface@" Foreground="@Text@" BorderBrush="@Stroke@">
- <ContextMenu.Template><ControlTemplate TargetType="ContextMenu">
-  <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="12" Padding="6">
-   <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
-  </Border>
- </ControlTemplate></ContextMenu.Template>
+ FontFamily="Segoe UI" FontSize="14" MinWidth="230" Background="@@Surface@@" Foreground="@@Text@@" BorderBrush="@@Stroke@@">
  <ContextMenu.Resources>
   <Style TargetType="MenuItem">
-   <Setter Property="Foreground" Value="@Text@"/>
+   <Setter Property="Foreground" Value="@@Text@@"/>
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="MenuItem">
-    <Border x:Name="Row" Background="Transparent" Padding="10,9" CornerRadius="7">
-     <StackPanel Orientation="Horizontal"><TextBlock Text="{Binding InputGestureText, RelativeSource={RelativeSource TemplatedParent}}" FontFamily="Segoe MDL2 Assets" Foreground="@Muted@" Width="28" VerticalAlignment="Center"/><ContentPresenter ContentSource="Header" RecognizesAccessKey="True"/></StackPanel>
+    <Border x:Name="Row" Background="Transparent" Padding="10,7" CornerRadius="6">
+     <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="20"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <ContentPresenter ContentSource="Icon" HorizontalAlignment="Left" VerticalAlignment="Center"/>
+      <ContentPresenter Grid.Column="1" ContentSource="Header" RecognizesAccessKey="False" VerticalAlignment="Center"/>
+      <TextBlock Grid.Column="2" Text="{TemplateBinding InputGestureText}" Foreground="@@Muted@@" FontSize="12" Margin="24,0,0,0" VerticalAlignment="Center"/>
+     </Grid>
     </Border>
     <ControlTemplate.Triggers>
-     <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Row" Property="Background" Value="@AccentWash@"/></Trigger>
+     <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Row" Property="Background" Value="@@Hover@@"/></Trigger>
+     <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.5"/></Trigger>
     </ControlTemplate.Triggers>
    </ControlTemplate></Setter.Value></Setter>
   </Style>
+  <Style x:Key="{x:Static MenuItem.SeparatorStyleKey}" TargetType="Separator">
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Separator">
+    <Border Height="1" Background="@@Stroke@@" Margin="8,4"/>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
  </ContextMenu.Resources>
- <MenuItem Header="Manage connections" AutomationProperties.Name="Manage connections" FontWeight="SemiBold" InputGestureText="&#xE770;" Tag="status"/>
- <MenuItem Header="Open logs" AutomationProperties.Name="Open logs" InputGestureText="&#xE8B7;" Tag="logs"/>
- <Separator Background="@Stroke@" Margin="10,3"/>
- <MenuItem Header="Hide tray icon" AutomationProperties.Name="Hide tray icon" InputGestureText="&#xE890;" Tag="hide"/>
+ <ContextMenu.Template><ControlTemplate TargetType="ContextMenu">
+  <Border Margin="8" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="5">
+   <Border.Effect><DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.22"/></Border.Effect>
+   <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+  </Border>
+ </ControlTemplate></ContextMenu.Template>
 </ContextMenu>
 '@
-    foreach ($key in $palette.Keys) {$xaml=$xaml.Replace("@$key@",$palette[$key])}
-    return [Windows.Markup.XamlReader]::Parse($xaml)
+    $xaml=ConvertTo-RecoveryXaml $xaml (Get-RecoveryDesktopPalette $Theme) 'ContextMenu.Resources'
+    $menu=[Windows.Markup.XamlReader]::Parse($xaml)
+    foreach ($entry in $Items) {
+        if (-not $entry) {continue}
+        if ($entry.Separator) {$null=$menu.Items.Add((New-Object Windows.Controls.Separator));continue}
+        $item=New-Object Windows.Controls.MenuItem
+        $item.Header=[string]$entry.Header;$item.Tag=[string]$entry.Tag
+        if ($entry.Hint) {$item.InputGestureText=[string]$entry.Hint}
+        if ($entry.ContainsKey('Enabled')) {$item.IsEnabled=[bool]$entry.Enabled}
+        if ($entry.Bold) {$item.FontWeight=[Windows.FontWeights]::SemiBold}
+        if ($entry.Dot) {
+            $dot=New-Object Windows.Shapes.Ellipse
+            $dot.Width=8;$dot.Height=8
+            $dot.SetResourceReference([Windows.Shapes.Shape]::FillProperty,"Proxy$($entry.Dot)")
+            $item.Icon=$dot
+        }
+        [Windows.Automation.AutomationProperties]::SetName($item,"$($entry.Header) $($entry.Hint)".Trim())
+        $null=$menu.Items.Add($item)
+    }
+    # The comma keeps PowerShell from unrolling the menu into its items.
+    return ,$menu
+}
+# Right-click menu: every connection with its state, then the panel actions.
+# Choosing a connection opens the panel on it; nothing is dropped from here.
+function New-RecoveryTrayMenu {
+    param([object[]]$Connections,[string]$Theme='system')
+    $rows=@($Connections | Where-Object {$_ -and $_.Slot})
+    $items=@()
+    foreach ($row in $rows) {
+        $dot=switch ([string]$row.Status) {'Connected' {'Green'} 'Problem' {'Red'} 'Off' {'Muted'} default {'Amber'}}
+        $items+=@{Header=[string]$row.Name;Hint=[string]$row.Status;Dot=$dot;Tag="toggle:$($row.Slot)"}
+    }
+    if ($items.Count) {$items+=@{Separator=$true}}
+    $on=@($rows | Where-Object {$_.Status -ne 'Off'}).Count
+    $items+=@{Header='Open Claude Proxy';Tag='status';Bold=$true}
+    $items+=@{Header='Reconnect all';Tag='reconnect-all';Enabled=($on -gt 0)}
+    $items+=@{Header='Open logs';Tag='logs'}
+    $items+=@{Separator=$true}
+    $items+=@{Header='Reset window size';Tag='reset'}
+    $items+=@{Header='Hide tray icon';Tag='hide'}
+    return ,(New-RecoveryMenu -Items $items -Theme $Theme)
+}
+# A tray menu closes on a click elsewhere only while its thread owns the active
+# window, so a 1 px transparent window holds the focus for as long as it is open.
+function Show-RecoveryTrayMenu {
+    param($Menu)
+    try {
+        $anchor=New-Object Windows.Window
+        $anchor.WindowStyle=[Windows.WindowStyle]::None;$anchor.AllowsTransparency=$true
+        $anchor.Background=[Windows.Media.Brushes]::Transparent;$anchor.ResizeMode=[Windows.ResizeMode]::NoResize
+        $anchor.ShowInTaskbar=$false;$anchor.Topmost=$true;$anchor.Width=1;$anchor.Height=1
+        $opened=[Diagnostics.Stopwatch]::StartNew()
+        $anchor.add_Deactivated({if ($opened.ElapsedMilliseconds -gt 200) {$Menu.IsOpen=$false}}.GetNewClosure())
+        $Menu.add_Closed({try {$anchor.Close()} catch { }}.GetNewClosure())
+        $anchor.Show()
+        $null=$anchor.Activate()
+    } catch { } # Without the anchor the menu still opens; it then closes on a choice or Esc.
+    $Menu.IsOpen=$true
+}
+# Connections for the tray menu: the running ones, plus the ones the panel last
+# listed as off (the tray thread cannot read the settings itself).
+function Get-RecoveryTrayRoutes {
+    param([string]$Root,[string]$Directory)
+    $rows=@(Get-RecoveryTrayConnections $Root)
+    $seen=@{}
+    foreach ($row in $rows) {$seen[[string]$row.Slot]=$true}
+    try {
+        $cached=[IO.File]::ReadAllText((Join-Path $Directory 'routes.cache')) | ConvertFrom-Json -ErrorAction Stop
+        foreach ($entry in @($cached)) {
+            $slot=[string]$entry.Slot
+            if ($slot -notmatch '^(main|node-[A-Za-z0-9][A-Za-z0-9._-]*)$' -or $seen.ContainsKey($slot)) {continue}
+            $seen[$slot]=$true
+            $rows+=[pscustomobject]@{Slot=$slot;Name=(Get-RecoveryDisplayName $slot);Status='Off';Claude='Off';Codex='Off';Detail='';Minutes=0;Sessions=0}
+        }
+    } catch { } # No panel has run yet: only running connections are listed.
+    return @($rows | Sort-Object Slot)
 }
 
 function Get-RecoveryPanelRoutes {
-    $active=@(Get-RecoveryTrayConnections (Get-RecoveryRoot))
+    $active=@(Get-RecoveryTrayConnections (Get-RecoveryRoot) -WithSessions)
     if (Test-RecoverySharedProxy) {return $active}
     $catalogue=@(Get-ProxyNodes)
     $names=@($catalogue | Where-Object {Test-NodeProvisioned $_.Host} | ForEach-Object {$_.Name})
@@ -1054,20 +1509,15 @@ function Get-RecoveryPanelRoutes {
                 if ($node.Name -ne $name -or -not (Test-NodeProvisioned $node.Host)) {continue}
             } elseif (-not (Test-SshAlias $name)) {continue}
         }
-        $parts=($slot -replace '^node-','') -split '-via-',2
-        $bySlot[$slot]=[pscustomobject]@{
-            Slot=$slot
-            Name=if ($slot -eq 'main') {'Default connection'} else {$parts[0].ToUpperInvariant()}
-            Route=if ($parts.Count -gt 1) {'via '+$parts[1].ToUpperInvariant()} elseif ($slot -eq 'main') {'Primary route'} else {'Direct route'}
-            Status='Disconnected';Claude='Offline';Codex='Offline'
-        }
+        $bySlot[$slot]=[pscustomobject]@{Slot=$slot;Name=(Get-RecoveryDisplayName $slot)
+            Status='Off';Claude='Off';Codex='Off';Detail='';Minutes=0;Sessions=0}
     }
     foreach ($slot in $bySlot.Keys | Sort-Object) {$bySlot[$slot]}
 }
 
 function Invoke-RecoveryPanelAction {
     param([ValidateSet('connect','reconnect','disconnect')][string]$Action,[string]$Slot,[int]$OwnerId,[string]$OwnerStarted)
-    if ($Slot -notmatch '^(main|node-[A-Za-z0-9][A-Za-z0-9._-]*)$') {throw 'Select a valid route.'}
+    if ($Slot -notmatch '^(main|node-[A-Za-z0-9][A-Za-z0-9._-]*)$') {throw 'Choose a valid connection.'}
     if (Test-RecoverySharedProxy) {throw 'This PC uses a shared proxy managed by its administrator.'}
     if (-not (Test-RecoveryOperation)) {
         Invoke-RecoveryOperation -Operation 'Invoke-RecoveryPanelAction' -Parameters $PSBoundParameters
@@ -1075,26 +1525,26 @@ function Invoke-RecoveryPanelAction {
     }
     $dir=Join-Path (Get-RecoveryRoot) $Slot
     if ($Action -eq 'connect') {
-        if (Test-RecoveryOwner $dir) {return 'This route is already running.'}
-        if (-not $script:TUNNEL_WATCHDOG) {throw 'Enable automatic recovery before managing routes from this panel.'}
-        if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) {throw 'Install OpenSSH Client in Windows Optional Features to connect.'}
+        if (Test-RecoveryOwner $dir) {return 'This connection is already on.'}
+        if (-not $script:TUNNEL_WATCHDOG) {throw 'Automatic recovery is off. Turn it on with proxy-config, then try again.'}
+        if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) {throw 'OpenSSH Client is missing. Install it in Windows Optional Features, then try again.'}
         if ($Slot -eq 'main') {
             Assert-ProxyRestartPorts @{Slot='main';HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT}
             $null=Start-RecoverySlot 'main' -RequireFreePorts
         } else {
             $name=$Slot.Substring(5)
-            if ((Get-NodeSlot $name) -ne $Slot) {throw 'This route is no longer in your configuration.'}
+            if ((Get-NodeSlot $name) -ne $Slot) {throw 'This connection is no longer in your settings.'}
             $catalogue=Find-ProxyNode $name
-            if ($catalogue -and -not (Confirm-NodeAlias $catalogue)) {throw 'The SSH settings for this route could not be prepared.'}
+            if ($catalogue -and -not (Confirm-NodeAlias $catalogue)) {throw 'The SSH settings for this connection could not be prepared.'}
             $context=Get-NodeContext $name
-            if (-not $context) {throw 'This route could not use its configured ports.'}
+            if (-not $context) {throw 'This connection could not use its configured ports.'}
             Assert-ProxyRestartPorts $context
             $null=Use-NodeContext $context {Start-RecoverySlot $Slot -RequireFreePorts}
         }
     } else {
         $current=Get-RecoveryStatus $dir owner
         if ($current.ProcessId -ne $OwnerId -or $current.Started -ne $OwnerStarted -or -not (Test-RecoveryOwner $dir)) {
-            throw 'This route changed since it was selected. Try again with the updated status.'
+            throw 'This connection changed a moment ago. Try again.'
         }
         if ($Action -eq 'reconnect') {
             # Hold the operation lock across stop/start, using the same ports
@@ -1112,11 +1562,11 @@ function Invoke-RecoveryPanelAction {
             if ($conflict) {throw "Port $($conflict.Port) is already in use. Close the app using it and try again."}
         }
         Stop-RecoveryOwner $dir
-        if ($Action -eq 'disconnect') {return 'Disconnected.'}
+        if ($Action -eq 'disconnect') {return 'Turned off.'}
         $null=Start-RecoverySlot $Slot -RequireFreePorts
     }
-    if (-not (Test-RecoveryOwner $dir)) {throw 'Could not start this route. Check the recovery logs for details.'}
-    return 'Route started. Status updates as Claude and Codex become available.'
+    if (-not (Test-RecoveryOwner $dir)) {throw 'The connection did not start. Open its log for details.'}
+    return 'Started.'
 }
 
 function Start-RecoveryPanelProcess {
@@ -1124,6 +1574,55 @@ function Start-RecoveryPanelProcess {
     if (-not $ProfilePath -or -not (Test-Path -LiteralPath $ProfilePath)) {throw 'The installed proxy script could not be found.'}
     $engine=Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') {'pwsh.exe'} else {'powershell.exe'})
     Start-Process -FilePath $engine -WindowStyle Hidden -ArgumentList @('-NoProfile','-STA','-ExecutionPolicy','Bypass','-File',('"' + $ProfilePath + '"'),'-RecoveryPanel')
+}
+# Open the panel, optionally with something to do (toggle a connection,
+# reconnect all, reset the window). A panel that is already running answers at
+# once; otherwise one is started and reads the same request.
+function Send-RecoveryPanelRequest {
+    param([string]$Directory,[string]$ProfilePath,[string]$Kind='show',[string]$Slot='')
+    if ($Kind -ne 'show') {
+        $dest=Join-Path $Directory 'panel.request'
+        $tmp="$dest.$([guid]::NewGuid().ToString('N'))"
+        try {
+            [IO.File]::WriteAllText($tmp,(@{Kind=$Kind;Slot=$Slot} | ConvertTo-Json -Compress))
+            if ([IO.File]::Exists($dest)) {[IO.File]::Delete($dest)}
+            [IO.File]::Move($tmp,$dest)
+        } finally {if ([IO.File]::Exists($tmp)) {[IO.File]::Delete($tmp)}}
+    }
+    $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $signal=$null;$running=$false
+    try {
+        $running=[Threading.EventWaitHandle]::TryOpenExisting("Local\ClaudeProxyPanel-$sid",[ref]$signal)
+        if ($running) {$null=$signal.Set()}
+    } catch {$running=$false}
+    finally {if ($signal) {$signal.Dispose()}}
+    if (-not $running) {Start-RecoveryPanelProcess $ProfilePath;return}
+    # Windows lets only the process that received the click hand over the
+    # foreground, so the caller activates the panel window once it shows.
+    try {
+        $panel=[int]([IO.File]::ReadAllText((Join-Path $Directory 'panel.pid')).Trim())
+        Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop
+        for ($i=0;$i -lt 10;$i++) {
+            Start-Sleep -Milliseconds 40
+            try {[Microsoft.VisualBasic.Interaction]::AppActivate($panel);break} catch { }
+        }
+    } catch { }
+}
+function Receive-RecoveryPanelRequest {
+    param([string]$Directory)
+    $path=Join-Path $Directory 'panel.request'
+    try {
+        if (-not [IO.File]::Exists($path)) {return $null}
+        $fresh=[IO.File]::GetLastWriteTimeUtc($path) -ge [datetime]::UtcNow.AddSeconds(-30)
+        $text=[IO.File]::ReadAllText($path)
+        [IO.File]::Delete($path)
+        if (-not $fresh) {return $null}   # A request nobody picked up is not acted on later.
+        $request=$text | ConvertFrom-Json -ErrorAction Stop
+        $kind=[string]$request.Kind;$slot=[string]$request.Slot
+        if ($kind -notin @('toggle','reconnect-all','reset')) {return $null}
+        if ($kind -eq 'toggle' -and $slot -notmatch '^(main|node-[A-Za-z0-9][A-Za-z0-9._-]*)$') {return $null}
+        return @{Kind=$kind;Slot=$slot}
+    } catch {return $null}
 }
 
 function New-RecoveryPanelShortcut {
@@ -1135,104 +1634,413 @@ function New-RecoveryPanelShortcut {
     $shortcut.TargetPath=Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') {'pwsh.exe'} else {'powershell.exe'})
     $shortcut.Arguments='-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $script:PROFILE_PATH + '" -RecoveryPanel'
     $shortcut.WorkingDirectory=$HOME
-    $shortcut.Description='Connect, reconnect and disconnect Claude Proxy routes'
+    $shortcut.Description='See Claude Proxy connections and turn them on or off'
     $shortcut.Save()
     return $path
 }
 
+# Window size, position and pin are kept per user next to the recovery records.
+function Get-RecoveryPanelState {
+    $state=@{Width=0.0;Height=0.0;Left=$null;Top=$null;Pinned=$false}
+    try {
+        $saved=[IO.File]::ReadAllText((Join-Path (Get-RecoveryRoot) 'panel.json')) | ConvertFrom-Json -ErrorAction Stop
+        foreach ($key in @('Width','Height','Left','Top')) {
+            if ($saved.$key -is [ValueType] -and $saved.$key -isnot [bool]) {$state[$key]=[double]$saved.$key}
+        }
+        $state.Pinned=($saved.Pinned -eq $true)
+    } catch { }
+    return $state
+}
+function Save-RecoveryPanelState {
+    param([hashtable]$State)
+    try {[IO.File]::WriteAllText((Join-Path (Get-RecoveryRoot) 'panel.json'),($State | ConvertTo-Json -Compress))} catch { }
+}
+# Where the panel opens. A saved size and position are used while the header
+# can still be reached; otherwise the panel fits its content and sits next to
+# the tray, on whichever edge the taskbar is on.
+function Resolve-RecoveryPanelBounds {
+    param([hashtable]$Saved,[hashtable]$WorkArea,[hashtable]$Screen,[double]$ContentHeight=420)
+    $minWidth=360.0;$minHeight=320.0;$gap=12.0
+    $sized=$Saved -and $Saved.Width -ge $minWidth -and $Saved.Height -ge $minHeight
+    $width=if ($sized) {[double]$Saved.Width} else {420.0}
+    $height=if ($sized) {[double]$Saved.Height} else {[Math]::Max($minHeight,[double]$ContentHeight)}
+    if ($Saved -and $null -ne $Saved.Left -and $null -ne $Saved.Top) {
+        $width=[Math]::Min($width,[Math]::Max($minWidth,[double]$Screen.Width))
+        $height=[Math]::Min($height,[Math]::Max($minHeight,[double]$Screen.Height))
+        $left=[double]$Saved.Left;$top=[double]$Saved.Top
+        $right=[double]$Screen.Left+[double]$Screen.Width;$bottom=[double]$Screen.Top+[double]$Screen.Height
+        if ($left+$width-80 -ge $Screen.Left -and $left+80 -le $right -and $top -ge $Screen.Top -and $top+48 -le $bottom) {
+            if (-not $sized -and $top+$height -gt $bottom) {$top=[Math]::Max([double]$Screen.Top,$bottom-$height)}
+            return @{Left=$left;Top=$top;Width=$width;Height=$height;Restored=$true}
+        }
+    }
+    $width=[Math]::Min($width,[Math]::Max($minWidth,[double]$WorkArea.Width-2*$gap))
+    $height=[Math]::Min($height,[Math]::Max($minHeight,[double]$WorkArea.Height-2*$gap))
+    $left=if ($WorkArea.Left -gt 0) {[double]$WorkArea.Left+$gap} else {[double]$WorkArea.Left+[double]$WorkArea.Width-$width-$gap}
+    $top=if ($WorkArea.Top -gt 0) {[double]$WorkArea.Top+$gap} else {[double]$WorkArea.Top+[double]$WorkArea.Height-$height-$gap}
+    return @{Left=$left;Top=$top;Width=$width;Height=$height;Restored=$false}
+}
+function Get-RecoveryPanelContentHeight {
+    param($View,[double]$Width=420)
+    try {
+        $content=$View.Window.Content
+        $content.Measure((New-Object Windows.Size($Width,[double]::PositiveInfinity)))
+        $height=$content.DesiredSize.Height
+        if ($height -gt 0) {return [Math]::Ceiling($height)+2}
+    } catch { }
+    return 190.0+124.0*[Math]::Max(1,$View.Rows.Count)
+}
+function Set-RecoveryPanelBounds {
+    param($View)
+    $window=$View.Window
+    $work=[Windows.SystemParameters]::WorkArea
+    $area=@{Left=$work.Left;Top=$work.Top;Width=$work.Width;Height=$work.Height}
+    $screen=@{Left=[Windows.SystemParameters]::VirtualScreenLeft;Top=[Windows.SystemParameters]::VirtualScreenTop
+        Width=[Windows.SystemParameters]::VirtualScreenWidth;Height=[Windows.SystemParameters]::VirtualScreenHeight}
+    $width=if ($View.Saved.Width -ge 360 -and $View.Saved.Height -ge 320) {[double]$View.Saved.Width} else {420.0}
+    Set-RecoveryStatusLayout $View $width
+    $bounds=Resolve-RecoveryPanelBounds $View.Saved $area $screen (Get-RecoveryPanelContentHeight $View $width)
+    if ($window.WindowState -ne [Windows.WindowState]::Normal) {$window.WindowState=[Windows.WindowState]::Normal}
+    $window.Width=$bounds.Width;$window.Height=$bounds.Height;$window.Left=$bounds.Left;$window.Top=$bounds.Top
+    $View.Applied=$bounds
+}
+# Only what the user changed is remembered: a panel that was never resized
+# keeps fitting its content, and one that was never moved stays by the tray.
+function Save-RecoveryPanelBounds {
+    param($View)
+    $window=$View.Window;$saved=$View.Saved
+    if ($window.IsVisible) {
+        $now=$null
+        if ($window.WindowState -eq [Windows.WindowState]::Normal) {
+            $now=@{Left=$window.Left;Top=$window.Top;Width=$window.ActualWidth;Height=$window.ActualHeight}
+        } else {
+            $rect=$window.RestoreBounds
+            if (-not $rect.IsEmpty) {$now=@{Left=$rect.Left;Top=$rect.Top;Width=$rect.Width;Height=$rect.Height}}
+        }
+        $was=$View.Applied
+        if ($now) {
+            if (-not $was -or $saved.Width -gt 0 -or [Math]::Abs($now.Width-$was.Width) -gt 1 -or [Math]::Abs($now.Height-$was.Height) -gt 1) {
+                $saved.Width=[double]$now.Width;$saved.Height=[double]$now.Height
+            }
+            if (-not $was -or $null -ne $saved.Left -or [Math]::Abs($now.Left-$was.Left) -gt 1 -or [Math]::Abs($now.Top-$was.Top) -gt 1) {
+                $saved.Left=[double]$now.Left;$saved.Top=[double]$now.Top
+            }
+        }
+    }
+    $saved.Pinned=[bool]$View.Pinned
+    Save-RecoveryPanelState $saved
+}
+# Unpinned, the panel is a flyout: on top, no taskbar button, and it closes on
+# Esc or a click elsewhere. Pinned, it is an ordinary window that stays open.
+function Set-RecoveryPanelPin {
+    param($View,[bool]$Pinned)
+    $View.Pinned=$Pinned
+    $View.PinButton.IsChecked=$Pinned
+    $View.Window.ShowInTaskbar=$Pinned
+    $View.Window.Topmost=-not $Pinned
+    $View.MinimizeButton.Visibility=if ($Pinned) {'Visible'} else {'Collapsed'}
+    $View.PinButton.ToolTip=if ($Pinned) {'Unpin: close when you click elsewhere'} else {'Pin: keep this window open'}
+}
+function Show-RecoveryPanelWindow {
+    param($View)
+    $window=$View.Window
+    if (-not $window.IsVisible) {
+        Set-RecoveryPanelBounds $View
+        $window.Show()
+        $View.ShownAt=[datetime]::UtcNow
+    }
+    if ($window.WindowState -eq [Windows.WindowState]::Minimized) {$window.WindowState=[Windows.WindowState]::Normal}
+    $null=$window.Activate()
+    if ($View.Order.Count -and $View.CanManage) {$null=$View.Rows[$View.Order[0]].Primary.Focus()}
+    $View.Refresh=$true
+}
+# Whether the panel is the window in use right now.
+function Test-RecoveryPanelActive {
+    param($View)
+    return [bool]$View.Window.IsActive
+}
+function Hide-RecoveryPanelWindow {
+    param($View,[string]$Reason='close')
+    if (-not $View.Window.IsVisible) {return}
+    Save-RecoveryPanelBounds $View
+    $View.AskingAll=$false
+    foreach ($row in @($View.Rows.Values)) {
+        if ($row.Asking) {$row.Asking='';Update-RecoveryStatusRow $View $row}
+    }
+    $View.Window.Hide()
+    $View.HiddenAt=[datetime]::UtcNow;$View.HiddenBy=$Reason
+}
+# Runs the action in the background with the installed script, which takes the
+# same operation lock and makes the same checks as the commands.
+function Start-RecoveryPanelTask {
+    param([hashtable]$Job)
+    $shell=[PowerShell]::Create()
+    $null=$shell.AddCommand($script:RECOVERY_PROFILE).AddParameter('PanelAction',$Job.Action).AddParameter('PanelSlot',$Job.Slot).AddParameter('PanelOwnerId',[int]$Job.OwnerId).AddParameter('PanelOwnerStarted',[string]$Job.OwnerStarted)
+    return @{PowerShell=$shell;Async=$shell.BeginInvoke()}
+}
+function Add-RecoveryPanelJob {
+    param($View,$Row,[string]$Action)
+    $Row.Busy=$Action;$Row.Asking='';$Row.Error='';$Row.Note=''
+    $null=$View.Jobs.Add(@{Action=$Action;Slot=[string]$Row.Slot;OwnerId=[int]$Row.Data.OwnerId;OwnerStarted=[string]$Row.Data.OwnerStarted})
+    Update-RecoveryStatusRow $View $Row
+}
+# One pass of the panel: act on what was clicked, collect a finished action,
+# start the next one. Actions run one at a time, in the order they were asked.
+function Step-RecoveryPanel {
+    param($View)
+    if ($View.LayoutDirty) {$View.LayoutDirty=$false;Set-RecoveryStatusLayout $View}
+    while ($View.Requests.Count) {
+        $request=$View.Requests.Dequeue()
+        $kind=[string]$request.Kind;$slot=[string]$request.Slot
+        $row=$null
+        if ($slot) {$row=$View.Rows[$slot]}
+        $on=$row -and $row.Data -and $row.Data.Status -ne 'Off'
+        if ($kind -eq 'show') {
+            # A click on the tray icon while the panel is open closes it: the click
+            # first takes the focus away, so the panel is not opened again.
+            $justClosed=$View.HiddenBy -eq 'deactivate' -and ([datetime]::UtcNow-$View.HiddenAt).TotalMilliseconds -lt 500
+            if ($request.Then -or -not $justClosed) {Show-RecoveryPanelWindow $View}
+            if ($request.Then) {$View.Requests.Enqueue($request.Then)}
+        }
+        elseif ($kind -eq 'hide') {Hide-RecoveryPanelWindow $View 'close'}
+        elseif ($kind -eq 'deactivated') {
+            # The event only records that the focus left at some moment. The panel
+            # closes when it is still in the background now, so a passing focus
+            # change cannot close it and discard a question it is asking.
+            if (-not $View.Pinned -and $View.Window.IsVisible -and -not (Test-RecoveryPanelActive $View) -and ([datetime]::UtcNow-$View.ShownAt).TotalMilliseconds -gt 250) {
+                Hide-RecoveryPanelWindow $View 'deactivate'
+            }
+        }
+        elseif ($kind -eq 'escape') {
+            $open=@($View.Rows.Values | Where-Object {$_.Asking})
+            if ($open.Count -or $View.AskingAll) {
+                $View.AskingAll=$false
+                foreach ($item in $open) {$item.Asking='';Update-RecoveryStatusRow $View $item;$null=$item.Primary.Focus()}
+                Update-RecoveryStatusFooter $View
+            } elseif (-not $View.Pinned) {Hide-RecoveryPanelWindow $View 'close'}
+        }
+        elseif ($kind -eq 'pin') {
+            Set-RecoveryPanelPin $View (-not $View.Pinned)
+            Save-RecoveryPanelBounds $View
+        }
+        elseif ($kind -eq 'reset') {
+            $View.Saved.Width=0.0;$View.Saved.Height=0.0;$View.Saved.Left=$null;$View.Saved.Top=$null
+            Save-RecoveryPanelState $View.Saved
+            if ($View.Window.IsVisible) {Set-RecoveryPanelBounds $View} else {Show-RecoveryPanelWindow $View}
+        }
+        elseif ($kind -eq 'logs') {Start-Process -FilePath explorer.exe -ArgumentList ('"'+(Get-RecoveryRoot)+'"')}
+        elseif ($kind -eq 'copy-command') {
+            try {[Windows.Clipboard]::SetText('proxy-nodes -refresh');$View.Message='Copied. Paste it into PowerShell.'}
+            catch {$View.Message='Could not copy. Type: proxy-nodes -refresh'}
+            $View.MessageUntil=[datetime]::UtcNow.AddSeconds(6)
+            Update-RecoveryStatusFooter $View
+        }
+        elseif ($kind -eq 'reconnect-all') {
+            if (-not $View.CanManage) {
+                $View.Message='This PC uses a shared proxy managed by its administrator.';$View.MessageUntil=[datetime]::UtcNow.AddSeconds(8)
+            } elseif (@($View.Connections | Where-Object {$_.Status -ne 'Off'}).Count) {
+                foreach ($item in @($View.Rows.Values | Where-Object {$_.Asking})) {$item.Asking='';Update-RecoveryStatusRow $View $item}
+                $View.AskingAll=$true
+            }
+            Update-RecoveryStatusFooter $View
+            if ($View.AskingAll) {$null=$View.FooterNo.Focus()}
+        }
+        elseif ($kind -eq 'confirm-all') {
+            # Only an answer to the question on screen starts the reconnects.
+            $asked=[bool]$View.AskingAll
+            $View.AskingAll=$false
+            if ($asked -and $View.CanManage) {
+                foreach ($name in $View.Order) {
+                    $item=$View.Rows[$name]
+                    if ($item -and -not $item.Busy -and $item.Data.Status -ne 'Off') {Add-RecoveryPanelJob $View $item 'reconnect'}
+                }
+            }
+            Update-RecoveryStatusFooter $View
+        }
+        elseif ($kind -eq 'cancel-all') {
+            $View.AskingAll=$false
+            Update-RecoveryStatusFooter $View
+            $null=$View.ReconnectAllButton.Focus()
+        }
+        elseif (-not $row) { }   # The connection is no longer listed.
+        elseif ($kind -eq 'toggle') {
+            if (-not $View.CanManage) {
+                $View.Message='This PC uses a shared proxy managed by its administrator.';$View.MessageUntil=[datetime]::UtcNow.AddSeconds(8)
+                Update-RecoveryStatusFooter $View
+            } elseif (-not $row.Busy) {
+                foreach ($item in @($View.Rows.Values | Where-Object {$_.Asking})) {$item.Asking='';Update-RecoveryStatusRow $View $item}
+                $View.AskingAll=$false
+                if ($on) {
+                    # Disconnecting can drop live sessions, so it is confirmed on the card.
+                    $row.Asking='disconnect'
+                    Update-RecoveryStatusRow $View $row
+                    $null=$row.ConfirmNo.Focus()
+                } else {Add-RecoveryPanelJob $View $row 'connect'}
+                Update-RecoveryStatusFooter $View
+                $row.Root.BringIntoView()
+            } else {Update-RecoveryStatusRow $View $row}
+        }
+        elseif ($kind -eq 'reconnect') {
+            if ($View.CanManage -and $on -and -not $row.Busy) {
+                foreach ($item in @($View.Rows.Values | Where-Object {$_.Asking})) {$item.Asking='';Update-RecoveryStatusRow $View $item}
+                $View.AskingAll=$false
+                $row.Asking='reconnect'
+                Update-RecoveryStatusRow $View $row
+                Update-RecoveryStatusFooter $View
+                $null=$row.ConfirmNo.Focus()
+            }
+        }
+        elseif ($kind -eq 'confirm') {
+            $action=[string]$row.Asking
+            if ($action -and $View.CanManage -and $on -and -not $row.Busy) {Add-RecoveryPanelJob $View $row $action}
+            else {$row.Asking='';Update-RecoveryStatusRow $View $row}
+            Update-RecoveryStatusFooter $View
+            $null=$row.More.Focus()
+        }
+        elseif ($kind -eq 'cancel') {
+            $row.Asking=''
+            Update-RecoveryStatusRow $View $row
+            $null=$row.Primary.Focus()
+        }
+        elseif ($kind -eq 'more') {
+            $address=if ($row.Data.HTTP) {"127.0.0.1:$($row.Data.HTTP)"} else {''}
+            $menu=New-RecoveryMenu -Theme $View.Theme -Items @(
+                @{Header='Copy proxy address';Tag='copy';Hint=$address;Enabled=[bool]$address}
+                @{Header='View log';Tag='log'}
+            )
+            foreach ($entry in $menu.Items) {
+                if ($entry -is [Windows.Controls.MenuItem]) {
+                    $entry.add_Click({param($sender,$e) $View.Requests.Enqueue(@{Kind=[string]$sender.Tag;Slot=$slot})}.GetNewClosure())
+                }
+            }
+            $menu.PlacementTarget=$row.More
+            $menu.Placement=[Windows.Controls.Primitives.PlacementMode]::Bottom
+            $menu.IsOpen=$true
+        }
+        elseif ($kind -eq 'copy') {
+            if ($row.Data.HTTP) {
+                $address="http://127.0.0.1:$($row.Data.HTTP)"
+                try {[Windows.Clipboard]::SetText($address);$row.Note="Copied $address"} catch {$row.Note='Could not copy the address.'}
+                $row.NoteUntil=[datetime]::UtcNow.AddSeconds(4)
+                Update-RecoveryStatusRow $View $row
+            }
+        }
+        elseif ($kind -eq 'log') {
+            $log=Join-Path (Join-Path (Get-RecoveryRoot) $slot) 'events.log'
+            if (Test-Path -LiteralPath $log) {Start-Process -FilePath notepad.exe -ArgumentList ('"'+$log+'"')}
+            else {
+                $row.Note='No log yet for this connection.';$row.NoteUntil=[datetime]::UtcNow.AddSeconds(4)
+                Update-RecoveryStatusRow $View $row
+            }
+        }
+    }
+    if ($View.Task -and $View.Task.Async.IsCompleted) {
+        $task=$View.Task;$View.Task=$null
+        $failed=''
+        try {$null=$task.PowerShell.EndInvoke($task.Async)}
+        catch {$failed=[string]$_.Exception.GetBaseException().Message;if (-not $failed) {$failed='The action failed. Open the log for details.'}}
+        finally {$task.PowerShell.Dispose()}
+        $done=$View.Rows[[string]$task.Job.Slot]
+        if ($done) {
+            # A failure stays on the row long enough to read; a new action clears it.
+            $done.Busy='';$done.Error=$failed;$done.ErrorUntil=[datetime]::UtcNow.AddSeconds(30)
+            Update-RecoveryStatusRow $View $done
+        } elseif ($failed) {$View.Message=$failed;$View.MessageUntil=[datetime]::UtcNow.AddSeconds(8)}
+        $View.Refresh=$true
+        Update-RecoveryStatusFooter $View
+    }
+    if (-not $View.Task -and $View.Jobs.Count) {
+        $job=$View.Jobs[0];$View.Jobs.RemoveAt(0)
+        try {
+            $task=Start-RecoveryPanelTask $job
+            $task.Job=$job
+            $View.Task=$task
+        } catch {
+            $failedRow=$View.Rows[[string]$job.Slot]
+            if ($failedRow) {
+                $failedRow.Busy='';$failedRow.Error=[string]$_.Exception.GetBaseException().Message
+                $failedRow.ErrorUntil=[datetime]::UtcNow.AddSeconds(30)
+                Update-RecoveryStatusRow $View $failedRow
+            }
+        }
+        Update-RecoveryStatusFooter $View
+    }
+    $now=[datetime]::UtcNow
+    foreach ($item in @($View.Rows.Values | Where-Object {($_.Note -and $now -ge $_.NoteUntil) -or ($_.Error -and $now -ge $_.ErrorUntil)})) {
+        if ($now -ge $item.NoteUntil) {$item.Note=''}
+        if ($now -ge $item.ErrorUntil) {$item.Error=''}
+        Update-RecoveryStatusRow $View $item
+    }
+}
+
+# The panel process. The first click starts it; closing only hides the window,
+# so the next click shows it at once. It exits after ten minutes out of sight.
 function Show-RecoveryPanel {
     $scope=Get-RecoveryIdentity -Slot ('.desktop-'+(Get-Process -Id $PID).SessionId)
     $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $activate=New-Object Threading.EventWaitHandle($false,'AutoReset',("Local\ClaudeProxyPanel-$sid"))
-    $lease=$null
-    $timer=$null
+    $lease=$null;$timer=$null;$view=$null
     try {
         try {$lease=[IO.File]::Open((Join-Path $scope 'panel.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)}
         catch [IO.IOException] {$null=$activate.Set();return}
+        [IO.File]::WriteAllText((Join-Path $scope 'panel.pid'),"$PID")
         $view=New-RecoveryStatusView
         $view.CanManage=-not (Test-RecoverySharedProxy)
-        $view.Task=$null
-        $view.Action=$null
-        foreach ($action in @('Connect','Reconnect','Disconnect')) {
-            $button=$view[$action+'Button']
-            $button.Tag=$action
-            $button.add_Click({
-                param($sender,$eventArgs)
-                $view.Action=@{Name=[string]$sender.Tag;Route=$view.Connections.SelectedItem}
-            }.GetNewClosure())
-        }
-        $view.ConfirmButton.add_Click({$view.Action=$view.Confirmation;$view.Action.Confirmed=$true;$view.Confirmation=$null}.GetNewClosure())
-        $view.CancelButton.add_Click({$view.Confirmation=$null;$view.SelectionChanged=$true}.GetNewClosure())
-        $view.Connections.add_SelectionChanged({$view.SelectionChanged=$true}.GetNewClosure())
-        $view.LogsButton.add_Click({$view.OpenLogs=$true}.GetNewClosure())
-        $view.Window.add_Closing({
-            param($sender,$eventArgs)
-            if ($view.Busy) {$eventArgs.Cancel=$true}
-        }.GetNewClosure())
+        $view.Saved=Get-RecoveryPanelState
+        Set-RecoveryPanelPin $view ([bool]$view.Saved.Pinned)
         Update-RecoveryStatusView $view @(Get-RecoveryPanelRoutes)
-        $view.SelectedSlot=$view.Connections.SelectedValue
+        # Alt+F4 and the taskbar's Close hide the window like the Close button.
+        $view.Window.add_Closing({
+            param($sender,$e)
+            if (-not $view.Exiting) {$e.Cancel=$true;$view.Requests.Enqueue(@{Kind='hide'})}
+        })
+        $view.Requests.Enqueue(@{Kind='show';Then=(Receive-RecoveryPanelRequest $scope)})
+        $state=@{NextRefresh=[datetime]::UtcNow.AddSeconds(2);IdleSince=[datetime]::UtcNow;Cache=''}
         $timer=New-Object Windows.Threading.DispatcherTimer
-        $timer.Interval=[TimeSpan]::FromMilliseconds(200)
-        $state=@{NextRefresh=[datetime]::MinValue}
+        $timer.Interval=[TimeSpan]::FromMilliseconds(50)
         $timer.add_Tick({
             try {
-                if ($activate.WaitOne(0)) {
-                    if ($view.Window.WindowState -eq 'Minimized') {$view.Window.WindowState='Normal'}
-                    $null=$view.Window.Activate()
-                }
-                if ($view.OpenLogs) {
-                    $view.OpenLogs=$false
-                    Start-Process -FilePath explorer.exe -ArgumentList ('"'+(Get-RecoveryRoot)+'"')
-                }
-                if ($view.SelectionChanged) {
-                    $view.SelectionChanged=$false
-                    if (-not $view.Busy -and $view.SelectedSlot -ne $view.Connections.SelectedValue) {$view.ActionNote=''}
-                    $view.SelectedSlot=$view.Connections.SelectedValue
-                    Update-RecoveryStatusActions $view
-                }
-                if ($view.Task -and $view.Pending.IsCompleted) {
-                    try {$view.ActionNote=($view.Task.EndInvoke($view.Pending) | Select-Object -Last 1).ToString()}
-                    catch {$view.ActionNote=$_.Exception.GetBaseException().Message}
-                    finally {$view.Task.Dispose();$view.Task=$null;$view.Busy=$false}
-                    $state.NextRefresh=[datetime]::MinValue
-                }
-                if ($view.Action) {
-                    $request=$view.Action
-                    $action=$request.Name
-                    $row=$request.Route
-                    $view.Action=$null
-                    if ($row -and -not $view.Busy -and $view.CanManage) {
-                        $proceed=$action -eq 'connect' -or $request.Confirmed
-                        if (-not $proceed) {
-                            $view.Confirmation=$request
-                            Update-RecoveryStatusActions $view
-                            $null=$view.CancelButton.Focus()
-                        }
-                        if ($proceed) {
-                            $view.Task=[PowerShell]::Create()
-                            $null=$view.Task.AddCommand($script:RECOVERY_PROFILE).AddParameter('PanelAction',$action).AddParameter('PanelSlot',$row.Slot).AddParameter('PanelOwnerId',[int]$row.OwnerId).AddParameter('PanelOwnerStarted',[string]$row.OwnerStarted)
-                            $view.Pending=$view.Task.BeginInvoke()
-                            $view.Busy=$true
-                            $view.ActionNote=switch ($action) {connect {'Connecting...'} reconnect {'Reconnecting...'} disconnect {'Disconnecting...'}}
-                            Update-RecoveryStatusActions $view
-                        }
+                if ($activate.WaitOne(0)) {$view.Requests.Enqueue(@{Kind='show';Then=(Receive-RecoveryPanelRequest $scope)})}
+                Step-RecoveryPanel $view
+                $now=[datetime]::UtcNow
+                $working=[bool]($view.Task -or $view.Jobs.Count)
+                $visible=$view.Window.IsVisible
+                if ($view.Refresh -or (($visible -or $working) -and $now -ge $state.NextRefresh)) {
+                    $view.Refresh=$false;$state.NextRefresh=$now.AddSeconds(2)
+                    $routes=@(Get-RecoveryPanelRoutes)
+                    Update-RecoveryStatusView $view $routes
+                    # The tray menu lists these, including the ones that are off.
+                    $cache=ConvertTo-Json -InputObject @($routes | ForEach-Object {@{Slot=[string]$_.Slot}}) -Compress
+                    if ($cache -ne $state.Cache) {
+                        [IO.File]::WriteAllText((Join-Path $scope 'routes.cache'),$cache)
+                        $state.Cache=$cache
                     }
                 }
-                if ([datetime]::UtcNow -ge $state.NextRefresh) {
-                    $state.NextRefresh=[datetime]::UtcNow.AddSeconds(2)
-                    Update-RecoveryStatusView $view @(Get-RecoveryPanelRoutes)
+                if ($visible -or $working) {$state.IdleSince=$now}
+                elseif (($now-$state.IdleSince).TotalMinutes -ge 10) {
+                    $view.Exiting=$true
+                    $timer.Stop()
+                    [Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvokeShutdown([Windows.Threading.DispatcherPriority]::Normal)
                 }
             } catch {
-                $view.ActionNote=$_.Exception.GetBaseException().Message
-                Update-RecoveryStatusActions $view
+                $view.Message=[string]$_.Exception.GetBaseException().Message
+                $view.MessageUntil=[datetime]::UtcNow.AddSeconds(8)
+                try {Update-RecoveryStatusFooter $view} catch { }
             }
         })
         $timer.Start()
-        $null=$view.Window.ShowDialog()
+        [Windows.Threading.Dispatcher]::Run()
     } finally {
         if ($timer) {$timer.Stop()}
-        if ($view -and $view.Task) {$view.Task.Dispose()}
-        if ($lease) {$lease.Dispose()}
+        if ($view) {
+            $view.Exiting=$true
+            if ($view.Scroll) {$view.Scroll.Timer.Stop()}
+            if ($view.Task) {try {$view.Task.PowerShell.Dispose()} catch { }}
+        }
+        if ($lease) {
+            try {[IO.File]::Delete((Join-Path $scope 'panel.pid'))} catch { }
+            $lease.Dispose()
+        }
         $activate.Dispose()
     }
 }
@@ -1254,7 +2062,12 @@ function New-RecoveryDesktopContext {
         $ctx.Queue=New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
         $ctx.Commands=New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
         $ctx.Stop=New-Object System.Threading.ManualResetEventSlim($false)
-        $ctx.Sync=[hashtable]::Synchronized(@{Ready=$false;Error='';ViewError='';LastSubmission='not-tested';Leader=$false;Visible=$false;SubmittedCount=0;LastEvent='';MenuOpen=$false})
+        $ctx.Sync=[hashtable]::Synchronized(@{Ready=$false;Error='';ViewError='';LastSubmission='not-tested';Leader=$false;Visible=$false;SubmittedCount=0;LastEvent='';MenuOpen=$false;TrayState=''})
+        # The tray thread has its own runspace, so it is given the functions it calls.
+        $trayFunctions=@{}
+        foreach ($name in @('Get-RecoveryDisplayName','Get-RecoveryTrayConnections','Get-RecoveryTraySummary','Get-RecoveryTrayRoutes','New-RecoveryTrayIcon','Get-RecoveryDesktopPalette','ConvertTo-RecoveryXaml','New-RecoveryMenu','New-RecoveryTrayMenu','Show-RecoveryTrayMenu','Start-RecoveryPanelProcess','Send-RecoveryPanelRequest')) {
+            $trayFunctions[$name]=(Get-Command -Name $name -CommandType Function -ErrorAction Stop).ScriptBlock.ToString()
+        }
         $ctx.Runspace=[RunspaceFactory]::CreateRunspace()
         $ctx.Runspace.ApartmentState='STA';$ctx.Runspace.ThreadOptions='ReuseThread';$ctx.Runspace.Open()
         $ctx.PowerShell=[PowerShell]::Create();$ctx.PowerShell.Runspace=$ctx.Runspace
@@ -1262,6 +2075,7 @@ function New-RecoveryDesktopContext {
             param($queue,$commands,$stop,$sync,$directory,$root,$profilePath,$viewFunctions)
             $ErrorActionPreference='Stop'
             $icon=$null;$lease=$null;$menu=$null
+            $icons=@{};$shown='';$nextSummary=[datetime]::MinValue
             $nextElection=[datetime]::MinValue
             foreach ($name in $viewFunctions.Keys) {Invoke-Expression "function $name { $($viewFunctions[$name]) }"}
             try {
@@ -1273,9 +2087,12 @@ function New-RecoveryDesktopContext {
                         catch [IO.IOException] { }
                         if ($lease) {
                             $icon=New-Object System.Windows.Forms.NotifyIcon
-                            $icon.Icon=[Drawing.SystemIcons]::Information
-                            $icon.Text='Claude Proxy - click for connection status'
+                            # The icon and its tooltip show the overall state; see the refresh below.
+                            try {$icons['off']=New-RecoveryTrayIcon 'off'} catch {$icons['off']=[Drawing.SystemIcons]::Information}
+                            $icon.Icon=$icons['off'];$shown='off'
+                            $icon.Text='Claude Proxy'
                             $icon.Visible=$true
+                            $nextSummary=[datetime]::MinValue
                             $icon.add_MouseClick({
                                 param($sender,$eventArgs)
                                 if ($eventArgs.Button -eq 'Left') {$commands.Enqueue('status')}
@@ -1297,14 +2114,30 @@ function New-RecoveryDesktopContext {
                         } finally {if ([IO.File]::Exists($tmp)) {[IO.File]::Delete($tmp)}}
                     }
                     if ($lease) {
+                        if ([datetime]::UtcNow -ge $nextSummary) {
+                            $nextSummary=[datetime]::UtcNow.AddSeconds(2)
+                            try {
+                                $summary=Get-RecoveryTraySummary @(Get-RecoveryTrayConnections $root)
+                                $state=[string]$summary.State
+                                if (-not $icons.ContainsKey($state)) {$icons[$state]=New-RecoveryTrayIcon $state}
+                                if ($shown -ne $state) {$icon.Icon=$icons[$state];$shown=$state}
+                                # Windows limits a tray tooltip to 63 characters.
+                                $tooltip="Claude Proxy - $($summary.Text)"
+                                if ($tooltip.Length -gt 63) {$tooltip=$tooltip.Substring(0,63)}
+                                if ($icon.Text -ne $tooltip) {$icon.Text=$tooltip}
+                                $sync.TrayState=$state
+                            } catch {$sync.ViewError=$_.Exception.Message}
+                        }
                         foreach ($file in @(Get-ChildItem -LiteralPath $directory -Filter '*.json' -File | Sort-Object LastWriteTimeUtc,Name | Select-Object -First 32)) {
                             try {
                                 $notice=[IO.File]::ReadAllText($file.FullName)|ConvertFrom-Json -ErrorAction Stop
                                 # Old or invalid messages must not poison the shared pump.
                                 if ($file.LastWriteTimeUtc -lt [datetime]::UtcNow.AddMinutes(-2) -or $notice.Event -notin @('lost','prolonged','restored','takeover','test') -or $notice.Icon -notin @('Info','Warning')) {continue}
-                                $icon.Icon=if ($notice.Icon -eq 'Warning') {[Drawing.SystemIcons]::Warning}else{[Drawing.SystemIcons]::Information}
                                 $icon.Visible=$true
-                                $title=if ($notice.Source) {"[$($notice.Source)] $($notice.Title)"} else {$notice.Title}
+                                $nextSummary=[datetime]::MinValue
+                                # The same name the panel shows, not the internal slot.
+                                $source=if ($notice.Source -and $notice.Source -ne 'proxy') {Get-RecoveryDisplayName ([string]$notice.Source)} else {''}
+                                $title=if ($source) {"${source}: $($notice.Title)"} else {$notice.Title}
                                 $tip=[Enum]::Parse([System.Windows.Forms.ToolTipIcon],$notice.Icon)
                                 $icon.ShowBalloonTip(10000,$title,$notice.Body,$tip)
                                 $sync.LastSubmission='submitted';$sync.SubmittedCount++;$sync.LastEvent=$notice.Event
@@ -1316,24 +2149,25 @@ function New-RecoveryDesktopContext {
                         $command=''
                         while ($commands.TryDequeue([ref]$command)) {
                             try {
-                                switch ($command) {
-                                    hide {
-                                        if ($menu) {$menu.IsOpen=$false}
-                                        $icon.Visible=$false
-                                    }
-                                    logs {Start-Process -FilePath explorer.exe -ArgumentList ('"'+$root+'"')}
-                                    status {Start-RecoveryPanelProcess $profilePath}
-                                    menu {
-                                        if ($menu) {$menu.IsOpen=$false}
-                                        $menu=New-RecoveryTrayMenu
-                                        foreach ($entry in $menu.Items) {
-                                            if ($entry -is [Windows.Controls.MenuItem]) {
-                                                $entry.add_Click({param($sender) $commands.Enqueue([string]$sender.Tag)})
-                                            }
-                                        }
-                                        $menu.IsOpen=$true
-                                    }
+                                if ($command -eq 'hide') {
+                                    if ($menu) {$menu.IsOpen=$false}
+                                    $icon.Visible=$false
                                 }
+                                elseif ($command -eq 'logs') {Start-Process -FilePath explorer.exe -ArgumentList ('"'+$root+'"')}
+                                elseif ($command -eq 'status') {Send-RecoveryPanelRequest $directory $profilePath}
+                                elseif ($command -eq 'menu') {
+                                    if ($menu) {$menu.IsOpen=$false}
+                                    $menu=New-RecoveryTrayMenu -Connections @(Get-RecoveryTrayRoutes $root $directory)
+                                    foreach ($entry in $menu.Items) {
+                                        if ($entry -is [Windows.Controls.MenuItem]) {
+                                            $entry.add_Click({param($sender) $commands.Enqueue([string]$sender.Tag)})
+                                        }
+                                    }
+                                    Show-RecoveryTrayMenu $menu
+                                }
+                                # The panel does the work: it confirms before anything can drop a session.
+                                elseif ($command -in @('reset','reconnect-all')) {Send-RecoveryPanelRequest $directory $profilePath $command}
+                                elseif ($command -like 'toggle:*') {Send-RecoveryPanelRequest $directory $profilePath 'toggle' $command.Substring(7)}
                                 $sync.ViewError=''
                             } catch {$sync.ViewError=$_.Exception.Message}
                         }
@@ -1351,11 +2185,7 @@ function New-RecoveryDesktopContext {
                 if ($lease) {$lease.Dispose()}
                 $sync.Ready=$false;$sync.Leader=$false;$sync.Visible=$false;$sync.MenuOpen=$false
             }
-        }).AddArgument($ctx.Queue).AddArgument($ctx.Commands).AddArgument($ctx.Stop).AddArgument($ctx.Sync).AddArgument($ctx.Directory).AddArgument($root).AddArgument($script:RECOVERY_PROFILE).AddArgument(@{
-            'Get-RecoveryDesktopPalette'=${function:Get-RecoveryDesktopPalette}.ToString()
-            'New-RecoveryTrayMenu'=${function:New-RecoveryTrayMenu}.ToString()
-            'Start-RecoveryPanelProcess'=${function:Start-RecoveryPanelProcess}.ToString()
-        })
+        }).AddArgument($ctx.Queue).AddArgument($ctx.Commands).AddArgument($ctx.Stop).AddArgument($ctx.Sync).AddArgument($ctx.Directory).AddArgument($root).AddArgument($script:RECOVERY_PROFILE).AddArgument($trayFunctions)
         $ctx.Async=$ctx.PowerShell.BeginInvoke()
         for ($i=0;$i -lt 50 -and -not $ctx.Sync.Ready -and -not $ctx.Async.IsCompleted;$i++) {Start-Sleep -Milliseconds 100}
         # Only a UI thread that reported ready is a backend; a failed or stuck one is not.
@@ -1364,7 +2194,7 @@ function New-RecoveryDesktopContext {
             $ctx.LastSubmission='failed'
             throw $why
         }
-        $ctx.Backend='windows-tray';$ctx.Reason='One shared taskbar icon per Windows session; click for status, right-click to hide. Windows notification settings control alerts.'
+        $ctx.Backend='windows-tray';$ctx.Reason='One shared taskbar icon per Windows session; click it for the panel, right-click for quick actions. Windows notification settings control alerts.'
     } catch {
         $ctx.Reason="Desktop initialization failed: $($_.Exception.Message)"
         Stop-RecoveryDesktopContext $ctx

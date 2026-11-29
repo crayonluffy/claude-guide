@@ -34,11 +34,21 @@ If you do not see the alert, examine the notification settings of your operating
 
 **Several Windows recovery icons appear, or clicking an icon does nothing.**
 Update with `proxy-update`. Recovery workers share one tray icon per Windows
-session. Click it or open **Claude Proxy** from the Windows Start menu, then
-select a route and choose **Connect**, **Reconnect**, or **Disconnect**. The
-Start menu shortcut also works when every route is disconnected. The right-click
-menu opens the panel or logs, or hides the tray icon. A new alert can show the
-icon again. Both the menu and panel follow your Windows light/dark app theme.
+session. The icon shows the overall state: a tick when everything is connected,
+an arc while a connection reconnects, an exclamation mark for a problem, and a
+ring when nothing is connected. Click it, or open **Claude Proxy** from the
+Windows Start menu, to see each connection. Each connection has its own card
+with a status badge, the Claude and Codex states, and the buttons **Connect** or
+**Disconnect**, and **Reconnect**. **Disconnect** and **Reconnect** ask first and
+tell you how many open sessions use the connection. The **...** button on a card
+has **Copy proxy address** and **View log**. When a connection has a problem, its
+card says why and what to do. The panel closes when you click elsewhere. Use the
+pin button to keep it open as a normal window. You can resize and move it. It
+remembers its size, position and pin. A wider window also shows the ports. The
+right-click menu lists the connections and has **Reconnect
+all**, **Open logs**, **Reset window size** and **Hide tray icon**. A new alert
+can show the icon again. The menu and panel follow your Windows light/dark app
+theme.
 Each node still has its own background recovery worker. Updating the script does
 not replace workers that are already running: restart those connections to load
 the change. To stop a connection, use `tunnel-stop -node NAME`; `cc-stop` stops all
