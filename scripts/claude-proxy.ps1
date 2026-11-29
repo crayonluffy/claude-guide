@@ -32,7 +32,11 @@
 # read it, and you choose (and can change) which VM serves it.
 # ============================================================
 
-param([switch]$RecoveryWorker, [string]$RecoveryDescriptor)
+param(
+    [switch]$RecoveryWorker, [string]$RecoveryDescriptor,
+    [switch]$RecoveryPanel, [ValidateSet('connect','reconnect','disconnect')][string]$PanelAction,
+    [string]$PanelSlot, [int]$PanelOwnerId, [string]$PanelOwnerStarted
+)
 $script:RECOVERY_PROFILE = $PSCommandPath
 
 $script:PROFILE_VERSION = '2.13.10'
@@ -363,8 +367,11 @@ function Get-RecoveryStatus {
 }
 function Test-RecoveryProcess {
     param([int]$ProcessId,[string]$Started)
-    $p = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
-    return ($p -and $Started -and "$($p.StartTime.ToUniversalTime().Ticks)" -eq $Started)
+    if (-not $Started) {return $false}
+    try {
+        $process=Get-Process -Id $ProcessId -ErrorAction Stop
+        return ("$($process.StartTime.ToUniversalTime().Ticks)" -eq $Started)
+    } catch {return $false} # The process may exit between lookup and reading StartTime.
 }
 function Stop-RecoveryProcess {
     param([int]$ProcessId,[string]$Started)
@@ -418,13 +425,18 @@ function Start-RecoveryOwner {
     return (Start-RecoverySlot 'main')
 }
 function Start-RecoverySlot {
-    param([string]$Slot)
+    param([string]$Slot,[switch]$RequireFreePorts)
     $dir = Get-RecoveryIdentity -Slot $Slot
     if (Test-RecoveryOwner $dir) {
         if (Test-Path (Join-Path $dir 'stopped')) { throw 'Recovery worker is still stopping; retry after it exits.' }
         return $dir
     }
-    if ($Slot -ne 'main') { Invoke-NodeMigration }
+    if ($RequireFreePorts) {
+        foreach ($port in @($script:HTTP_PORT,$script:SOCKS_PORT)) {
+            if (Test-Port $port) {throw "Port $port is already in use. Close the app using it and try again."}
+        }
+    }
+    elseif ($Slot -ne 'main') { Invoke-NodeMigration }
     elseif ((Test-Port $script:HTTP_PORT) -or (Test-Port $script:SOCKS_PORT)) {
         # A tunnel from an older profile (ssh on our ports, nothing that heals it) is
         # replaced by one with an owner on the same ports. A foreign program is never touched.
@@ -754,7 +766,11 @@ function Get-RecoveryTrayConnections {
             $phases=@{}
             foreach ($provider in @('claude','codex')) {
                 try {
-                    $state=[IO.File]::ReadAllText((Join-Path $dir.FullName "$provider.json")) | ConvertFrom-Json -ErrorAction Stop
+                    $healthPath=Join-Path $dir.FullName "$provider.json"
+                    $state=$null
+                    if ([IO.File]::GetLastWriteTimeUtc($healthPath).Ticks -ge [long]$owner.Started) {
+                        $state=[IO.File]::ReadAllText($healthPath) | ConvertFrom-Json -ErrorAction Stop
+                    }
                     $phase=if ($state.failure_kind -eq 'conflict' -and $state.phase -ne 'healthy') {'conflict'} elseif ($state.phase) {$state.phase} else {'unknown'}
                 } catch {$phase='unknown'}
                 $phases[$provider]=switch ($phase) {healthy {'Online'} conflict {'Needs attention'} unknown {'Checking'} default {'Reconnecting'}}
@@ -765,16 +781,11 @@ function Get-RecoveryTrayConnections {
             $parts=($dir.Name -replace '^node-','') -split '-via-',2
             [pscustomobject]@{Slot=$dir.Name;Name=$(if ($dir.Name -eq 'main') {'Default connection'} else {$parts[0].ToUpperInvariant()})
                 Route=$(if ($parts.Count -gt 1) {'via '+$parts[1].ToUpperInvariant()} elseif ($dir.Name -eq 'main') {'Primary route'} else {'Direct route'})
-                HTTP=$cfg.HTTP_PORT;SOCKS=$cfg.SOCKS_PORT;Claude=$phases.claude;Codex=$phases.codex;Status=$status}
+                HTTP=$cfg.HTTP_PORT;SOCKS=$cfg.SOCKS_PORT;Claude=$phases.claude;Codex=$phases.codex;Status=$status
+                OwnerId=[int]$owner.ProcessId;OwnerStarted=[string]$owner.Started}
         } catch { } # A stopping worker or a partially written record is skipped.
     })
     return $rows
-}
-function Get-RecoveryTraySummary {
-    param([string]$Root)
-    $rows=@(Get-RecoveryTrayConnections $Root | ForEach-Object {"$($_.Slot)  |  HTTP $($_.HTTP) / SOCKS $($_.SOCKS)`r`n  claude: $($_.Claude) / codex: $($_.Codex)"})
-    if (-not $rows.Count) {return 'No active recovery workers. Start a connection with cc, cx or chrome-proxy.'}
-    return ($rows -join "`r`n`r`n")
 }
 function Get-RecoveryDesktopPalette {
     param([string]$Theme='system')
@@ -838,21 +849,35 @@ function New-RecoveryStatusView {
    </Grid>
    <StackPanel Grid.Row="1" Margin="28,13,28,22">
     <TextBlock Text="Connections" FontSize="30" FontWeight="SemiBold"/>
-    <TextBlock Text="Your routes, at a glance." Foreground="@@Muted@@" Margin="0,5,0,22"/>
-    <Border Background="@@AccentWash@@" CornerRadius="12" Padding="18,16">
+    <Border Background="@@AccentWash@@" CornerRadius="12" Padding="18,16" Margin="0,15,0,0">
      <Grid>
       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
       <StackPanel><TextBlock x:Name="OverviewTitle" FontSize="16" FontWeight="SemiBold"/><TextBlock x:Name="OverviewDetail" Foreground="@@Muted@@" Margin="0,6,0,0" TextWrapping="Wrap"/></StackPanel>
       <Border Grid.Column="1" Background="@@Surface@@" CornerRadius="8" Padding="12,8" Margin="16,0,0,0" VerticalAlignment="Center"><TextBlock x:Name="Count" Foreground="@@Accent@@" FontWeight="SemiBold"/></Border>
      </Grid>
     </Border>
-    <TextBlock Text="ACTIVE ROUTES" FontSize="10" FontWeight="SemiBold" Foreground="@@Muted@@" Margin="0,23,0,-8"/>
+    <TextBlock Text="ROUTES" FontSize="10" FontWeight="SemiBold" Foreground="@@Muted@@" Margin="0,23,0,-8"/>
    </StackPanel>
    <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="28,0,28,0">
     <StackPanel>
-     <ItemsControl x:Name="Connections">
-      <ItemsControl.ItemTemplate><DataTemplate>
-       <Border Background="@@Card@@" BorderBrush="@@Stroke@@" BorderThickness="1" CornerRadius="12" Padding="17,15" Margin="0,0,0,10">
+     <ListBox x:Name="Connections" SelectedValuePath="Slot" Background="Transparent" BorderThickness="0" AutomationProperties.Name="Connection routes">
+      <ListBox.ItemContainerStyle>
+       <Style TargetType="ListBoxItem">
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem">
+         <Border x:Name="Selection" BorderBrush="Transparent" BorderThickness="2" CornerRadius="14" Margin="0,0,0,8">
+          <ContentPresenter/>
+         </Border>
+         <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Selection" Property="BorderBrush" Value="@@Stroke@@"/></Trigger>
+          <Trigger Property="IsSelected" Value="True"><Setter TargetName="Selection" Property="BorderBrush" Value="@@Accent@@"/></Trigger>
+          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Selection" Property="BorderBrush" Value="@@Accent@@"/></Trigger>
+         </ControlTemplate.Triggers>
+        </ControlTemplate></Setter.Value></Setter>
+       </Style>
+      </ListBox.ItemContainerStyle>
+      <ListBox.ItemTemplate><DataTemplate>
+       <Border Background="@@Card@@" BorderBrush="@@Stroke@@" BorderThickness="1" CornerRadius="12" Padding="17,12">
         <Grid>
          <Grid.ColumnDefinitions><ColumnDefinition Width="48"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
          <Border Background="@@AccentWash@@" CornerRadius="10" Width="38" Height="38" VerticalAlignment="Top">
@@ -869,17 +894,28 @@ function New-RecoveryStatusView {
          <Border Grid.Column="2" Background="{Binding StatusBackground}" CornerRadius="8" Padding="9,5" VerticalAlignment="Top" Margin="10,0,0,0"><TextBlock Text="{Binding Status}" Foreground="{Binding StatusBrush}" FontSize="10" FontWeight="SemiBold"/></Border>
         </Grid>
        </Border>
-      </DataTemplate></ItemsControl.ItemTemplate>
-     </ItemsControl>
-     <TextBlock x:Name="Empty" Text="Start a connection with cc, cx or chrome-proxy." Foreground="@@Muted@@" TextWrapping="Wrap" Margin="0,12,0,24"/>
+      </DataTemplate></ListBox.ItemTemplate>
+     </ListBox>
+     <TextBlock x:Name="Empty" Text="No routes are available." Foreground="@@Muted@@" TextWrapping="Wrap" Margin="0,12,0,24"/>
     </StackPanel>
    </ScrollViewer>
    <Border Grid.Row="3" BorderBrush="@@Stroke@@" BorderThickness="0,1,0,0" Padding="28,16,28,18" Margin="0,12,0,0">
-    <Grid>
-     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-     <StackPanel VerticalAlignment="Center"><TextBlock x:Name="Updated" Foreground="@@Muted@@" FontSize="11"/><TextBlock Text="Closing this window keeps your connections running." Foreground="@@Muted@@" FontSize="10" Margin="0,5,12,0" TextWrapping="Wrap"/></StackPanel>
-     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"><Button x:Name="RefreshButton" Content="Refresh" Margin="0,0,8,0"/><Button x:Name="LogsButton" Content="Open logs"/></StackPanel>
-    </Grid>
+    <StackPanel>
+     <TextBlock x:Name="ActionMessage" Foreground="@@Muted@@" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" Margin="0,0,0,10"/>
+     <DockPanel x:Name="ActionButtons">
+      <Button x:Name="LogsButton" Content="Open logs" DockPanel.Dock="Right"/>
+      <StackPanel Orientation="Horizontal">
+       <Button x:Name="ConnectButton" Content="Connect" Background="@@AccentWash@@" Foreground="@@Accent@@" Margin="0,0,8,0"/>
+       <Button x:Name="ReconnectButton" Content="Reconnect" Margin="0,0,8,0"/>
+       <Button x:Name="DisconnectButton" Content="Disconnect"/>
+      </StackPanel>
+     </DockPanel>
+     <StackPanel x:Name="ConfirmationButtons" Orientation="Horizontal" Visibility="Collapsed">
+      <Button x:Name="ConfirmButton" Background="@@AccentWash@@" Foreground="@@Accent@@" Margin="0,0,8,0"/>
+      <Button x:Name="CancelButton" Content="Cancel"/>
+     </StackPanel>
+     <TextBlock x:Name="Updated" Foreground="@@Muted@@" FontSize="10" Margin="0,9,0,0"/>
+    </StackPanel>
    </Border>
   </Grid>
  </Border>
@@ -894,13 +930,33 @@ function New-RecoveryStatusView {
     try {$window=[Windows.Markup.XamlReader]::Load($reader)} finally {$reader.Close()}
     [Windows.Forms.Integration.ElementHost]::EnableModelessKeyboardInterop($window)
     $window.Height=[Math]::Min(780,[Windows.SystemParameters]::WorkArea.Height-70)
-    $view=@{Window=$window;Palette=$palette;Theme=$Theme;Signature='';RefreshRequested=$false;Closed=$false}
-    foreach ($name in @('Connections','OverviewTitle','OverviewDetail','Count','Updated','Empty','RefreshButton','LogsButton','MinimizeButton','CloseButton')) {$view[$name]=$window.FindName($name)}
+    $view=@{Window=$window;Palette=$palette;Theme=$Theme;Signature='';Closed=$false;CanManage=$true;Busy=$false;ActionNote=''}
+    foreach ($name in @('Connections','OverviewTitle','OverviewDetail','Count','Updated','Empty','LogsButton','MinimizeButton','CloseButton','ConnectButton','ReconnectButton','DisconnectButton','ActionMessage','ActionButtons','ConfirmationButtons','ConfirmButton','CancelButton')) {$view[$name]=$window.FindName($name)}
     $view.CloseButton.add_Click({$view.Window.Close()}.GetNewClosure())
     $view.MinimizeButton.add_Click({$view.Window.WindowState='Minimized'}.GetNewClosure())
-    $view.RefreshButton.add_Click({$view.RefreshRequested=$true}.GetNewClosure())
     $window.add_Closed({$view.Closed=$true}.GetNewClosure())
     return $view
+}
+function Update-RecoveryStatusActions {
+    param($View)
+    $route=$View.Connections.SelectedItem
+    $confirmation=$View.Confirmation
+    $available=$route -and $View.CanManage -and -not $View.Busy
+    $isOpen=$route -and $route.Status -ne 'Disconnected'
+    $View.ConnectButton.IsEnabled=($available -and -not $isOpen)
+    $View.ReconnectButton.IsEnabled=($available -and $isOpen)
+    $View.DisconnectButton.IsEnabled=($available -and $isOpen)
+    $View.ConnectButton.Visibility=if ($isOpen) {'Collapsed'} else {'Visible'}
+    $View.ReconnectButton.Visibility=if ($isOpen) {'Visible'} else {'Collapsed'}
+    $View.DisconnectButton.Visibility=if ($isOpen) {'Visible'} else {'Collapsed'}
+    $View.ActionButtons.Visibility=if ($confirmation) {'Collapsed'} else {'Visible'}
+    $View.ConfirmationButtons.Visibility=if ($confirmation) {'Visible'} else {'Collapsed'}
+    $View.Connections.IsEnabled=-not $confirmation
+    if ($confirmation) {$View.ConfirmButton.Content=$confirmation.Name}
+    $View.ActionMessage.Text=if ($confirmation) {"$($confirmation.Name) $($confirmation.Route.Name) ($($confirmation.Route.Route))? Apps using this route may lose their connection."}
+        elseif ($View.ActionNote) {$View.ActionNote}
+        elseif (-not $View.CanManage) {'This PC uses a shared proxy managed by its administrator.'}
+        elseif ($route) {"Selected: $($route.Name) ($($route.Route))"} else {'Select a route to manage it.'}
 }
 function Update-RecoveryStatusView {
     param($View,[object[]]$Connections)
@@ -911,30 +967,276 @@ function Update-RecoveryStatusView {
         $View.Palette=$palette;$View.Signature=''
     }
     $rows=@($Connections);$online=@($rows|Where-Object {$_.Status -eq 'Connected'}).Count
-    $attention=$rows.Count-$online
-    $View.OverviewTitle.Text=if (-not $rows.Count) {'No active connections'} elseif (-not $attention) {'All connections are online'} elseif ($attention -eq 1) {'1 connection needs attention'} else {"$attention connections need attention"}
-    $View.OverviewDetail.Text=if ($rows.Count) {'Automatic recovery keeps your routes connected.'} else {'Your active routes will appear here.'}
-    $View.Count.Text="$online / $($rows.Count) online"
+    $active=@($rows|Where-Object {$_.Status -ne 'Disconnected'}).Count
+    $attention=$active-$online
+    $View.OverviewTitle.Text=if (-not $active) {'No active connections'} elseif (-not $attention) {'All connections are online'} elseif ($attention -eq 1) {'1 connection needs attention'} else {"$attention connections need attention"}
+    $View.OverviewDetail.Text=if (-not $View.CanManage) {'Your administrator manages the shared proxy.'}
+        elseif ($active) {'Automatic recovery is on for active routes.'} else {'Select a route and click Connect to get started.'}
+    $View.Count.Text="$online online"
     $View.Updated.Text='Updated '+(Get-Date -Format 'HH:mm:ss')
     $View.Empty.Visibility=if ($rows.Count) {'Collapsed'} else {'Visible'}
     $signature=ConvertTo-Json -InputObject $rows -Compress
     if ($View.Signature -ne $signature) {
         $p=$View.Palette
+        $selection=$View.Connections.SelectedValue
         $display=@(foreach ($row in $rows) {
-            $healthy=$row.Status -eq 'Connected';$checking=$row.Status -eq 'Checking'
+            $healthy=$row.Status -eq 'Connected';$neutral=$row.Status -in @('Checking','Disconnected')
             [pscustomobject]@{Slot=$row.Slot;Name=$row.Name;Route=$row.Route;Claude=$row.Claude;Codex=$row.Codex;Status=$row.Status
+                OwnerId=$row.OwnerId;OwnerStarted=$row.OwnerStarted
                 Monogram=$(if ($row.Slot -eq 'main') {'DF'} else {$row.Name.Substring(0,[Math]::Min(3,$row.Name.Length))})
-                Ports="HTTP $($row.HTTP)   /   SOCKS $($row.SOCKS)"
-                ClaudeBrush=$(if ($row.Claude -eq 'Online') {$p.Green} elseif ($row.Claude -eq 'Checking') {$p.Muted} else {$p.Amber})
-                CodexBrush=$(if ($row.Codex -eq 'Online') {$p.Green} elseif ($row.Codex -eq 'Checking') {$p.Muted} else {$p.Amber})
-                StatusBrush=$(if ($healthy) {$p.Green} elseif ($checking) {$p.Muted} else {$p.Amber})
-                StatusBackground=$(if ($healthy) {$p.GreenWash} elseif ($checking) {$p.NeutralWash} else {$p.AmberWash})}
+                Ports=$(if ($row.HTTP) {"HTTP $($row.HTTP)   /   SOCKS $($row.SOCKS)"})
+                ClaudeBrush=$(if ($row.Claude -eq 'Online') {$p.Green} elseif ($row.Claude -in @('Checking','Offline')) {$p.Muted} else {$p.Amber})
+                CodexBrush=$(if ($row.Codex -eq 'Online') {$p.Green} elseif ($row.Codex -in @('Checking','Offline')) {$p.Muted} else {$p.Amber})
+                StatusBrush=$(if ($healthy) {$p.Green} elseif ($neutral) {$p.Muted} else {$p.Amber})
+                StatusBackground=$(if ($healthy) {$p.GreenWash} elseif ($neutral) {$p.NeutralWash} else {$p.AmberWash})}
         })
         $View.Connections.ItemsSource=$display
+        if ($selection) {$View.Connections.SelectedValue=$selection}
+        if ($View.Connections.SelectedIndex -lt 0 -and $display.Count) {$View.Connections.SelectedIndex=0}
         $View.Signature=$signature
     }
-    $View.RefreshRequested=$false
+    Update-RecoveryStatusActions $View
 }
+function New-RecoveryTrayMenu {
+    param([string]$Theme='system')
+    Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase -ErrorAction Stop
+    $palette=Get-RecoveryDesktopPalette $Theme
+    $xaml=@'
+<ContextMenu xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Placement="MousePoint"
+ FontFamily="Segoe UI" FontSize="13" MinWidth="234" HasDropShadow="True"
+ Background="@Surface@" Foreground="@Text@" BorderBrush="@Stroke@">
+ <ContextMenu.Template><ControlTemplate TargetType="ContextMenu">
+  <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="12" Padding="6">
+   <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+  </Border>
+ </ControlTemplate></ContextMenu.Template>
+ <ContextMenu.Resources>
+  <Style TargetType="MenuItem">
+   <Setter Property="Foreground" Value="@Text@"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="MenuItem">
+    <Border x:Name="Row" Background="Transparent" Padding="10,9" CornerRadius="7">
+     <StackPanel Orientation="Horizontal"><TextBlock Text="{Binding InputGestureText, RelativeSource={RelativeSource TemplatedParent}}" FontFamily="Segoe MDL2 Assets" Foreground="@Muted@" Width="28" VerticalAlignment="Center"/><ContentPresenter ContentSource="Header" RecognizesAccessKey="True"/></StackPanel>
+    </Border>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Row" Property="Background" Value="@AccentWash@"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+ </ContextMenu.Resources>
+ <MenuItem Header="Manage connections" AutomationProperties.Name="Manage connections" FontWeight="SemiBold" InputGestureText="&#xE770;" Tag="status"/>
+ <MenuItem Header="Open logs" AutomationProperties.Name="Open logs" InputGestureText="&#xE8B7;" Tag="logs"/>
+ <Separator Background="@Stroke@" Margin="10,3"/>
+ <MenuItem Header="Hide tray icon" AutomationProperties.Name="Hide tray icon" InputGestureText="&#xE890;" Tag="hide"/>
+</ContextMenu>
+'@
+    foreach ($key in $palette.Keys) {$xaml=$xaml.Replace("@$key@",$palette[$key])}
+    return [Windows.Markup.XamlReader]::Parse($xaml)
+}
+
+function Get-RecoveryPanelRoutes {
+    $active=@(Get-RecoveryTrayConnections (Get-RecoveryRoot))
+    if (Test-RecoverySharedProxy) {return $active}
+    $catalogue=@(Get-ProxyNodes)
+    $names=@($catalogue | Where-Object {Test-NodeProvisioned $_.Host} | ForEach-Object {$_.Name})
+    $names+=@(Get-ChildItem -LiteralPath (Get-RecoveryRoot) -Directory -Filter 'node-*' -ErrorAction SilentlyContinue |
+        Where-Object {Test-Path -LiteralPath (Join-Path $_.FullName 'descriptor.json')} | ForEach-Object {$_.Name.Substring(5)})
+    $names+=@($script:NODE_PORTS.Keys)
+    $slots=@('main')+@($names | Where-Object {$_ -match '^[A-Za-z0-9][A-Za-z0-9._-]*$'} | Sort-Object -Unique | ForEach-Object {"node-$_"})
+    $bySlot=@{}
+    foreach ($route in $active) {$bySlot[$route.Slot]=$route}
+    foreach ($slot in $slots) {
+        if ($bySlot.ContainsKey($slot)) {continue}
+        if ($slot -ne 'main') {
+            $name=$slot.Substring(5)
+            $node=$catalogue | Where-Object {$_.Name -eq $name -or $_.Alias -eq $name} | Select-Object -First 1
+            if ($node) {
+                if ($node.Name -ne $name -or -not (Test-NodeProvisioned $node.Host)) {continue}
+            } elseif (-not (Test-SshAlias $name)) {continue}
+        }
+        $parts=($slot -replace '^node-','') -split '-via-',2
+        $bySlot[$slot]=[pscustomobject]@{
+            Slot=$slot
+            Name=if ($slot -eq 'main') {'Default connection'} else {$parts[0].ToUpperInvariant()}
+            Route=if ($parts.Count -gt 1) {'via '+$parts[1].ToUpperInvariant()} elseif ($slot -eq 'main') {'Primary route'} else {'Direct route'}
+            Status='Disconnected';Claude='Offline';Codex='Offline'
+        }
+    }
+    foreach ($slot in $bySlot.Keys | Sort-Object) {$bySlot[$slot]}
+}
+
+function Invoke-RecoveryPanelAction {
+    param([ValidateSet('connect','reconnect','disconnect')][string]$Action,[string]$Slot,[int]$OwnerId,[string]$OwnerStarted)
+    if ($Slot -notmatch '^(main|node-[A-Za-z0-9][A-Za-z0-9._-]*)$') {throw 'Select a valid route.'}
+    if (Test-RecoverySharedProxy) {throw 'This PC uses a shared proxy managed by its administrator.'}
+    if (-not (Test-RecoveryOperation)) {
+        Invoke-RecoveryOperation -Operation 'Invoke-RecoveryPanelAction' -Parameters $PSBoundParameters
+        return
+    }
+    $dir=Join-Path (Get-RecoveryRoot) $Slot
+    if ($Action -eq 'connect') {
+        if (Test-RecoveryOwner $dir) {return 'This route is already running.'}
+        if (-not $script:TUNNEL_WATCHDOG) {throw 'Enable automatic recovery before managing routes from this panel.'}
+        if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) {throw 'Install OpenSSH Client in Windows Optional Features to connect.'}
+        if ($Slot -eq 'main') {
+            Assert-ProxyRestartPorts @{Slot='main';HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT}
+            $null=Start-RecoverySlot 'main' -RequireFreePorts
+        } else {
+            $name=$Slot.Substring(5)
+            if ((Get-NodeSlot $name) -ne $Slot) {throw 'This route is no longer in your configuration.'}
+            $catalogue=Find-ProxyNode $name
+            if ($catalogue -and -not (Confirm-NodeAlias $catalogue)) {throw 'The SSH settings for this route could not be prepared.'}
+            $context=Get-NodeContext $name
+            if (-not $context) {throw 'This route could not use its configured ports.'}
+            Assert-ProxyRestartPorts $context
+            $null=Use-NodeContext $context {Start-RecoverySlot $Slot -RequireFreePorts}
+        }
+    } else {
+        $current=Get-RecoveryStatus $dir owner
+        if ($current.ProcessId -ne $OwnerId -or $current.Started -ne $OwnerStarted -or -not (Test-RecoveryOwner $dir)) {
+            throw 'This route changed since it was selected. Try again with the updated status.'
+        }
+        if ($Action -eq 'reconnect') {
+            # Hold the operation lock across stop/start, using the same ports
+            # and SSH settings the running worker was using.
+            $descriptor=Get-RecoveryStatus $dir descriptor
+            if (-not $descriptor.HTTP_PORT -or -not $descriptor.SOCKS_PORT) {throw 'Could not read the running connection settings.'}
+            foreach ($key in $script:CONF_KEYS) {
+                if ($null -ne $descriptor.$key) {Set-Variable -Name $key -Value $descriptor.$key -Scope Script}
+            }
+            Assert-ProxyRestartPorts @{Slot=$Slot;HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT}
+            $ssh=Get-RecoveryStatus $dir sshpid
+            $ownedSsh=0
+            if ($ssh.Pid -and (Test-RecoveryProcess $ssh.Pid $ssh.Started)) {$ownedSsh=$ssh.Pid}
+            $conflict=Test-RecoveryPortConflict $ownedSsh
+            if ($conflict) {throw "Port $($conflict.Port) is already in use. Close the app using it and try again."}
+        }
+        Stop-RecoveryOwner $dir
+        if ($Action -eq 'disconnect') {return 'Disconnected.'}
+        $null=Start-RecoverySlot $Slot -RequireFreePorts
+    }
+    if (-not (Test-RecoveryOwner $dir)) {throw 'Could not start this route. Check the recovery logs for details.'}
+    return 'Route started. Status updates as Claude and Codex become available.'
+}
+
+function Start-RecoveryPanelProcess {
+    param([string]$ProfilePath)
+    if (-not $ProfilePath -or -not (Test-Path -LiteralPath $ProfilePath)) {throw 'The installed proxy script could not be found.'}
+    $engine=Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') {'pwsh.exe'} else {'powershell.exe'})
+    Start-Process -FilePath $engine -WindowStyle Hidden -ArgumentList @('-NoProfile','-STA','-ExecutionPolicy','Bypass','-File',('"' + $ProfilePath + '"'),'-RecoveryPanel')
+}
+
+function New-RecoveryPanelShortcut {
+    $apps=[Environment]::GetFolderPath('Programs')
+    if (-not $apps) {throw 'Windows could not locate the Start menu folder.'}
+    $path=Join-Path $apps 'Claude Proxy.lnk'
+    $shell=New-Object -ComObject WScript.Shell
+    $shortcut=$shell.CreateShortcut($path)
+    $shortcut.TargetPath=Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') {'pwsh.exe'} else {'powershell.exe'})
+    $shortcut.Arguments='-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $script:PROFILE_PATH + '" -RecoveryPanel'
+    $shortcut.WorkingDirectory=$HOME
+    $shortcut.Description='Connect, reconnect and disconnect Claude Proxy routes'
+    $shortcut.Save()
+    return $path
+}
+
+function Show-RecoveryPanel {
+    $scope=Get-RecoveryIdentity -Slot ('.desktop-'+(Get-Process -Id $PID).SessionId)
+    $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $activate=New-Object Threading.EventWaitHandle($false,'AutoReset',("Local\ClaudeProxyPanel-$sid"))
+    $lease=$null
+    $timer=$null
+    try {
+        try {$lease=[IO.File]::Open((Join-Path $scope 'panel.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)}
+        catch [IO.IOException] {$null=$activate.Set();return}
+        $view=New-RecoveryStatusView
+        $view.CanManage=-not (Test-RecoverySharedProxy)
+        $view.Task=$null
+        $view.Action=$null
+        foreach ($action in @('Connect','Reconnect','Disconnect')) {
+            $button=$view[$action+'Button']
+            $button.Tag=$action
+            $button.add_Click({
+                param($sender,$eventArgs)
+                $view.Action=@{Name=[string]$sender.Tag;Route=$view.Connections.SelectedItem}
+            }.GetNewClosure())
+        }
+        $view.ConfirmButton.add_Click({$view.Action=$view.Confirmation;$view.Action.Confirmed=$true;$view.Confirmation=$null}.GetNewClosure())
+        $view.CancelButton.add_Click({$view.Confirmation=$null;$view.SelectionChanged=$true}.GetNewClosure())
+        $view.Connections.add_SelectionChanged({$view.SelectionChanged=$true}.GetNewClosure())
+        $view.LogsButton.add_Click({$view.OpenLogs=$true}.GetNewClosure())
+        $view.Window.add_Closing({
+            param($sender,$eventArgs)
+            if ($view.Busy) {$eventArgs.Cancel=$true}
+        }.GetNewClosure())
+        Update-RecoveryStatusView $view @(Get-RecoveryPanelRoutes)
+        $view.SelectedSlot=$view.Connections.SelectedValue
+        $timer=New-Object Windows.Threading.DispatcherTimer
+        $timer.Interval=[TimeSpan]::FromMilliseconds(200)
+        $state=@{NextRefresh=[datetime]::MinValue}
+        $timer.add_Tick({
+            try {
+                if ($activate.WaitOne(0)) {
+                    if ($view.Window.WindowState -eq 'Minimized') {$view.Window.WindowState='Normal'}
+                    $null=$view.Window.Activate()
+                }
+                if ($view.OpenLogs) {
+                    $view.OpenLogs=$false
+                    Start-Process -FilePath explorer.exe -ArgumentList ('"'+(Get-RecoveryRoot)+'"')
+                }
+                if ($view.SelectionChanged) {
+                    $view.SelectionChanged=$false
+                    if (-not $view.Busy -and $view.SelectedSlot -ne $view.Connections.SelectedValue) {$view.ActionNote=''}
+                    $view.SelectedSlot=$view.Connections.SelectedValue
+                    Update-RecoveryStatusActions $view
+                }
+                if ($view.Task -and $view.Pending.IsCompleted) {
+                    try {$view.ActionNote=($view.Task.EndInvoke($view.Pending) | Select-Object -Last 1).ToString()}
+                    catch {$view.ActionNote=$_.Exception.GetBaseException().Message}
+                    finally {$view.Task.Dispose();$view.Task=$null;$view.Busy=$false}
+                    $state.NextRefresh=[datetime]::MinValue
+                }
+                if ($view.Action) {
+                    $request=$view.Action
+                    $action=$request.Name
+                    $row=$request.Route
+                    $view.Action=$null
+                    if ($row -and -not $view.Busy -and $view.CanManage) {
+                        $proceed=$action -eq 'connect' -or $request.Confirmed
+                        if (-not $proceed) {
+                            $view.Confirmation=$request
+                            Update-RecoveryStatusActions $view
+                            $null=$view.CancelButton.Focus()
+                        }
+                        if ($proceed) {
+                            $view.Task=[PowerShell]::Create()
+                            $null=$view.Task.AddCommand($script:RECOVERY_PROFILE).AddParameter('PanelAction',$action).AddParameter('PanelSlot',$row.Slot).AddParameter('PanelOwnerId',[int]$row.OwnerId).AddParameter('PanelOwnerStarted',[string]$row.OwnerStarted)
+                            $view.Pending=$view.Task.BeginInvoke()
+                            $view.Busy=$true
+                            $view.ActionNote=switch ($action) {connect {'Connecting...'} reconnect {'Reconnecting...'} disconnect {'Disconnecting...'}}
+                            Update-RecoveryStatusActions $view
+                        }
+                    }
+                }
+                if ([datetime]::UtcNow -ge $state.NextRefresh) {
+                    $state.NextRefresh=[datetime]::UtcNow.AddSeconds(2)
+                    Update-RecoveryStatusView $view @(Get-RecoveryPanelRoutes)
+                }
+            } catch {
+                $view.ActionNote=$_.Exception.GetBaseException().Message
+                Update-RecoveryStatusActions $view
+            }
+        })
+        $timer.Start()
+        $null=$view.Window.ShowDialog()
+    } finally {
+        if ($timer) {$timer.Stop()}
+        if ($view -and $view.Task) {$view.Task.Dispose()}
+        if ($lease) {$lease.Dispose()}
+        $activate.Dispose()
+    }
+}
+
 function New-RecoveryDesktopContext {
     param([string]$Identity)
     $mode=if ($null -eq $script:DESKTOP_NOTIFICATIONS) {'auto'}else{"$script:DESKTOP_NOTIFICATIONS"}
@@ -952,14 +1254,14 @@ function New-RecoveryDesktopContext {
         $ctx.Queue=New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
         $ctx.Commands=New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
         $ctx.Stop=New-Object System.Threading.ManualResetEventSlim($false)
-        $ctx.Sync=[hashtable]::Synchronized(@{Ready=$false;Error='';ViewError='';LastSubmission='not-tested';Leader=$false;Visible=$false;SubmittedCount=0;LastEvent='';StatusOpen=$false})
+        $ctx.Sync=[hashtable]::Synchronized(@{Ready=$false;Error='';ViewError='';LastSubmission='not-tested';Leader=$false;Visible=$false;SubmittedCount=0;LastEvent='';MenuOpen=$false})
         $ctx.Runspace=[RunspaceFactory]::CreateRunspace()
         $ctx.Runspace.ApartmentState='STA';$ctx.Runspace.ThreadOptions='ReuseThread';$ctx.Runspace.Open()
         $ctx.PowerShell=[PowerShell]::Create();$ctx.PowerShell.Runspace=$ctx.Runspace
         [void]$ctx.PowerShell.AddScript({
-            param($queue,$commands,$stop,$sync,$directory,$root,$viewFunctions)
+            param($queue,$commands,$stop,$sync,$directory,$root,$profilePath,$viewFunctions)
             $ErrorActionPreference='Stop'
-            $icon=$null;$lease=$null;$menu=$null;$view=$null;$nextRefresh=[datetime]::MinValue
+            $icon=$null;$lease=$null;$menu=$null
             $nextElection=[datetime]::MinValue
             foreach ($name in $viewFunctions.Keys) {Invoke-Expression "function $name { $($viewFunctions[$name]) }"}
             try {
@@ -974,23 +1276,11 @@ function New-RecoveryDesktopContext {
                             $icon.Icon=[Drawing.SystemIcons]::Information
                             $icon.Text='Claude Proxy - click for connection status'
                             $icon.Visible=$true
-                            $menu=New-Object System.Windows.Forms.ContextMenuStrip
-                            $palette=Get-RecoveryDesktopPalette
-                            $menu.RenderMode='System';$menu.ShowImageMargin=$false
-                            $menu.BackColor=[Drawing.ColorTranslator]::FromHtml($palette.Surface)
-                            $menu.ForeColor=[Drawing.ColorTranslator]::FromHtml($palette.Text)
-                            $menu.Font=New-Object Drawing.Font('Segoe UI',10)
-                            $menu.Padding=New-Object Windows.Forms.Padding(6)
-                            $statusItem=$menu.Items.Add('Connection status')
-                            $statusItem.add_Click({$commands.Enqueue('status')})
-                            $logsItem=$menu.Items.Add('Open recovery logs')
-                            $logsItem.add_Click({$commands.Enqueue('logs')})
-                            $null=$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-                            $hideItem=$menu.Items.Add('Hide icon (recovery stays on)')
-                            $hideItem.add_Click({$commands.Enqueue('hide')})
-                            foreach ($entry in $menu.Items) {if ($entry -is [Windows.Forms.ToolStripMenuItem]) {$entry.Padding=New-Object Windows.Forms.Padding(8,7,8,7)}}
-                            $icon.ContextMenuStrip=$menu
-                            $icon.add_MouseClick({param($sender,$eventArgs) if ($eventArgs.Button -eq [Windows.Forms.MouseButtons]::Left) {$commands.Enqueue('status')}})
+                            $icon.add_MouseClick({
+                                param($sender,$eventArgs)
+                                if ($eventArgs.Button -eq 'Left') {$commands.Enqueue('status')}
+                                if ($eventArgs.Button -eq 'Right') {$commands.Enqueue('menu')}
+                            })
                             $sync.Leader=$true
                         }
                     }
@@ -1025,30 +1315,30 @@ function New-RecoveryDesktopContext {
                         }
                         $command=''
                         while ($commands.TryDequeue([ref]$command)) {
-                            switch ($command) {
-                                hide {$icon.Visible=$false}
-                                logs {Start-Process -FilePath explorer.exe -ArgumentList ('"'+$root+'"')}
-                                status {
-                                    try {
-                                        if (-not $view -or $view.Closed) {
-                                            $view=New-RecoveryStatusView
-                                            $view.LogsButton.add_Click({$commands.Enqueue('logs')})
+                            try {
+                                switch ($command) {
+                                    hide {
+                                        if ($menu) {$menu.IsOpen=$false}
+                                        $icon.Visible=$false
+                                    }
+                                    logs {Start-Process -FilePath explorer.exe -ArgumentList ('"'+$root+'"')}
+                                    status {Start-RecoveryPanelProcess $profilePath}
+                                    menu {
+                                        if ($menu) {$menu.IsOpen=$false}
+                                        $menu=New-RecoveryTrayMenu
+                                        foreach ($entry in $menu.Items) {
+                                            if ($entry -is [Windows.Controls.MenuItem]) {
+                                                $entry.add_Click({param($sender) $commands.Enqueue([string]$sender.Tag)})
+                                            }
                                         }
-                                        Update-RecoveryStatusView $view @(Get-RecoveryTrayConnections $root)
-                                        if ($view.Window.WindowState -eq 'Minimized') {$view.Window.WindowState='Normal'}
-                                        $view.Window.Show();$null=$view.Window.Activate()
-                                        $nextRefresh=[datetime]::UtcNow.AddSeconds(2)
-                                        $sync.ViewError=''
-                                    } catch {$sync.ViewError=$_.Exception.Message}
+                                        $menu.IsOpen=$true
+                                    }
                                 }
-                            }
-                        }
-                        if ($view -and -not $view.Closed -and $view.Window.IsVisible -and ($view.RefreshRequested -or [datetime]::UtcNow -ge $nextRefresh)) {
-                            try {Update-RecoveryStatusView $view @(Get-RecoveryTrayConnections $root)} catch {$sync.ViewError=$_.Exception.Message}
-                            $nextRefresh=[datetime]::UtcNow.AddSeconds(2)
+                                $sync.ViewError=''
+                            } catch {$sync.ViewError=$_.Exception.Message}
                         }
                         $sync.Visible=$icon.Visible
-                        $sync.StatusOpen=($view -and -not $view.Closed -and $view.Window.IsVisible)
+                        $sync.MenuOpen=($menu -and $menu.IsOpen)
                     }
                     # This dedicated UI thread owns the tray window and message pump.
                     [System.Windows.Forms.Application]::DoEvents()
@@ -1056,17 +1346,15 @@ function New-RecoveryDesktopContext {
                 }
             } catch {$sync.Error=$_.Exception.Message;$sync.LastSubmission='failed'}
             finally {
-                if ($view -and -not $view.Closed) {$view.Window.Close()}
                 if ($icon) {$icon.Visible=$false;$icon.Dispose()}
-                if ($menu) {$menu.Dispose()}
+                if ($menu) {$menu.IsOpen=$false}
                 if ($lease) {$lease.Dispose()}
-                $sync.Ready=$false;$sync.Leader=$false;$sync.Visible=$false;$sync.StatusOpen=$false
+                $sync.Ready=$false;$sync.Leader=$false;$sync.Visible=$false;$sync.MenuOpen=$false
             }
-        }).AddArgument($ctx.Queue).AddArgument($ctx.Commands).AddArgument($ctx.Stop).AddArgument($ctx.Sync).AddArgument($ctx.Directory).AddArgument($root).AddArgument(@{
-            'Get-RecoveryTrayConnections'=${function:Get-RecoveryTrayConnections}.ToString()
+        }).AddArgument($ctx.Queue).AddArgument($ctx.Commands).AddArgument($ctx.Stop).AddArgument($ctx.Sync).AddArgument($ctx.Directory).AddArgument($root).AddArgument($script:RECOVERY_PROFILE).AddArgument(@{
             'Get-RecoveryDesktopPalette'=${function:Get-RecoveryDesktopPalette}.ToString()
-            'New-RecoveryStatusView'=${function:New-RecoveryStatusView}.ToString()
-            'Update-RecoveryStatusView'=${function:Update-RecoveryStatusView}.ToString()
+            'New-RecoveryTrayMenu'=${function:New-RecoveryTrayMenu}.ToString()
+            'Start-RecoveryPanelProcess'=${function:Start-RecoveryPanelProcess}.ToString()
         })
         $ctx.Async=$ctx.PowerShell.BeginInvoke()
         for ($i=0;$i -lt 50 -and -not $ctx.Sync.Ready -and -not $ctx.Async.IsCompleted;$i++) {Start-Sleep -Milliseconds 100}
@@ -1105,7 +1393,7 @@ function Get-RecoveryDesktopStatus {
         if ($Context.Sync.LastSubmission -ne 'not-tested') {$result=$Context.Sync.LastSubmission}
         if ($Context.Sync.Error) {$result='failed';$reason=$Context.Sync.Error}
     }
-    return @{backend=$Context.Backend;submission=$result;reason=$reason;tray_owner=[bool]$Context.Sync.Leader;tray_visible=[bool]$Context.Sync.Visible;panel_open=[bool]$Context.Sync.StatusOpen;panel_error="$($Context.Sync.ViewError)"}
+    return @{backend=$Context.Backend;submission=$result;reason=$reason;tray_owner=[bool]$Context.Sync.Leader;tray_visible=[bool]$Context.Sync.Visible;tray_menu_open=[bool]$Context.Sync.MenuOpen;panel_error="$($Context.Sync.ViewError)"}
 }
 function Stop-RecoveryDesktopContext {
     param($Context)
@@ -4294,10 +4582,30 @@ function cc-manual {
 }
 
 # Internal entry is deliberately after definitions and before interactive initialization.
+if ($PanelAction) {
+    $ErrorActionPreference='Stop'
+    Invoke-RecoveryPanelAction -Action $PanelAction -Slot $PanelSlot -OwnerId $PanelOwnerId -OwnerStarted $PanelOwnerStarted
+    return
+}
+if ($RecoveryPanel) {
+    $ErrorActionPreference='Stop'
+    Show-RecoveryPanel
+    return
+}
 if ($RecoveryWorker) {
     if (-not $RecoveryDescriptor) { throw 'Missing recovery descriptor' }
     Invoke-RecoveryWorker $RecoveryDescriptor
     return
+}
+
+# Existing installs also get the launcher the first time the updated profile loads.
+if ($env:OS -eq 'Windows_NT' -and $PSCommandPath -eq $script:PROFILE_PATH) {
+    try {
+        $programs=[Environment]::GetFolderPath('Programs')
+        if ($programs -and -not (Test-Path -LiteralPath (Join-Path $programs 'Claude Proxy.lnk'))) {
+            $null=New-RecoveryPanelShortcut
+        }
+    } catch { }
 }
 
 # Kill switch: make sure Claude's settings point at the tunnel (also protects IDE

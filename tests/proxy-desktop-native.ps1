@@ -69,23 +69,13 @@ try {
  $before=$leader.Sync.SubmittedCount
  Assert (Send-RecoveryDesktopNotification $follower test 'Claude') 'notification after hide rejected'
  Wait-Until {$leader.Sync.Visible -and $leader.Sync.SubmittedCount -gt $before} 'new alert re-shows the icon'
- $leader.Commands.Enqueue('status')
- Wait-Until {$leader.Sync.StatusOpen} 'status window opens without blocking the notification pump'
- Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
- $processCondition=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ProcessIdProperty,$PID)
- $titleCondition=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty,'Claude Proxy - Connection status')
- $windowCondition=New-Object Windows.Automation.AndCondition($processCondition,$titleCondition)
- $statusWindow=[Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Children,$windowCondition)
- Assert ($null -ne $statusWindow) 'native status window is inaccessible'
- $closeButton=$statusWindow.FindFirst([Windows.Automation.TreeScope]::Descendants,(New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty,'Close')))
- Assert ($null -ne $closeButton) 'accessible close button is missing'
- $closeButton.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
- try {Wait-Until {-not $leader.Sync.StatusOpen} 'native close action'} catch {throw "$_; notifier state: $($leader.Sync|ConvertTo-Json -Compress)"}
- $leader.Commands.Enqueue('status')
- Wait-Until {$leader.Sync.StatusOpen} 'status window reopens after close'
+ $leader.Commands.Enqueue('menu')
+ try {Wait-Until {$leader.Sync.MenuOpen} 'native tray menu opens'} catch {throw "$_; $($leader.Sync.ViewError)"}
  $before=$leader.Sync.SubmittedCount
- Assert (Send-RecoveryDesktopNotification $follower test 'Codex') 'notification with status open rejected'
- Wait-Until {$leader.Sync.SubmittedCount -gt $before} 'status window keeps processing alerts'
+ Assert (Send-RecoveryDesktopNotification $follower test 'Codex') 'notification with the menu open rejected'
+ Wait-Until {$leader.Sync.SubmittedCount -gt $before} 'tray menu keeps processing alerts'
+ $leader.Commands.Enqueue('hide')
+ Wait-Until {-not $leader.Sync.MenuOpen -and -not $leader.Sync.Visible} 'hiding the tray closes its menu'
  Stop-RecoveryDesktopContext $leader
  Wait-Until {@($contexts|Where-Object {-not $_.Closed -and $_.Sync.Leader}).Count -eq 1} 'tray ownership handoff'
  $successor=@($contexts|Where-Object {-not $_.Closed -and $_.Sync.Leader})[0]
@@ -94,7 +84,7 @@ try {
  Assert (Send-RecoveryDesktopNotification $sender test 'Claude') 'successor notification rejected'
  Wait-Until {$successor.Sync.SubmittedCount -ge 1} 'delivery after owner handoff and malformed message'
  Assert (-not $successor.Sync.Error) "tray failed: $($successor.Sync.Error)"
- 'PASS: five native workers share one tray, relay alerts, hide/re-show, open status, and hand off ownership'
+ 'PASS: five native workers share one tray, relay alerts, open and dismiss the menu, hide/re-show, and hand off ownership'
 } finally {
  if ($child) {if (-not $child.HasExited) {$child.Kill();$null=$child.WaitForExit(5000)};$child.Dispose()}
  foreach ($context in $contexts) {Stop-RecoveryDesktopContext $context}

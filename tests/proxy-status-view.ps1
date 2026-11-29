@@ -23,7 +23,9 @@ try {
  $rows=@(Get-RecoveryTrayConnections $scratch)
  Assert ($rows.Count -eq 2) 'active connections not loaded'
  $view=New-RecoveryStatusView
+ Assert ($null -ne $view.ConnectButton -and $null -ne $view.DisconnectButton -and $null -ne $view.ReconnectButton) 'connection actions are missing from the panel'
  Update-RecoveryStatusView $view $rows
+ Assert ($view.DisconnectButton.IsEnabled -and -not $view.ConnectButton.IsEnabled) 'an active connection has the wrong available actions'
  $view.Window.Show()
  Add-Type -AssemblyName System.Windows.Forms
  Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class StatusViewKeys { [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); }'
@@ -57,9 +59,33 @@ try {
  Assert (@($rows|Where-Object {$_.Slot -eq 'node-sg'})[0].Codex -eq 'Checking') 'missing health falsely reported online'
  Update-RecoveryStatusView $view @()
  Assert ($view.Connections.Items.Count -eq 0 -and $view.OverviewTitle.Text -eq 'No active connections') 'empty state is incorrect'
+ Update-RecoveryStatusView $view @([pscustomobject]@{Slot='main';Name='Default connection';Route='Primary route';Status='Disconnected';Claude='Offline';Codex='Offline'})
+ Assert ($view.ConnectButton.IsEnabled -and -not $view.DisconnectButton.IsEnabled -and -not $view.ReconnectButton.IsEnabled) 'a disconnected route cannot be connected directly'
+ $menu=New-RecoveryTrayMenu
+ Assert ($menu.Items.Count -eq 4 -and $menu.Items[0].Tag -eq 'status' -and $menu.Items[0].Header -eq 'Manage connections') 'the tray menu does not expose the GUI as its main action'
+ $view.CanManage=$false
+ Update-RecoveryStatusActions $view
+ Assert (-not $view.ConnectButton.IsEnabled) 'a shared proxy client can start a tunnel through the panel'
+ $view.CanManage=$true
  $view.Window.Close()
  Assert (-not $view.Window.IsVisible) 'status window cannot be closed'
- 'PASS: native status cards reflect healthy connections, partial outage, recovery, missing health, empty state and close'
+
+ # A reconnect must leave the watchdog running while a foreign app holds a port.
+ function Get-RecoveryRoot {return $scratch}
+ function Test-RecoveryOperation {return $true}
+ function Test-RecoveryOwner {return $true}
+ function Assert-ProxyRestartPorts {}
+ function Test-RecoveryPortConflict {return @{Port=8181;Pid=0;Name='Another app'}}
+ function Stop-RecoveryOwner {throw 'FAIL: reconnect stopped the worker despite a known port conflict'}
+ $script:CONF_KEYS=@('HTTP_PORT','SOCKS_PORT')
+ $owner=Get-RecoveryStatus (Join-Path $scratch 'node-sg') owner
+ try {
+  Invoke-RecoveryPanelAction reconnect 'node-sg' $owner.ProcessId $owner.Started
+  throw 'FAIL: reconnect accepted an occupied port'
+ } catch {
+  if ($_.Exception.Message -notmatch '^Port 8181 is already in use') {throw}
+ }
+ 'PASS: native status, connection actions, shared mode and safe reconnect under a port conflict'
 } finally {
  if ($view -and $view.Window.IsVisible) {$view.Window.Close()}
  if (Test-Path -LiteralPath $scratch) {Remove-Item -LiteralPath $scratch -Recurse -Force}
