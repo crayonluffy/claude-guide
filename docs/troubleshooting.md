@@ -32,6 +32,15 @@ Use the desktop alerts:
 
 If you do not see the alert, examine the notification settings of your operating system. "Focus" and "Do Not Disturb" can hide alerts. A headless SSH or WSL session can have no desktop service. Refer to [desktop alerts](kill-switch.md#desktop-alerts-while-the-cli-owns-the-terminal). To see all alerts without a real outage, type `proxy-test prolonged --fast --desktop`. Each alert shows `[SIMULATION]`.
 
+**Several Windows recovery icons appear, or clicking an icon does nothing.**
+Update with `proxy-update`. Recovery workers share one tray icon per Windows
+session. Click it for connection status, or right-click for status, recovery logs
+and **Hide icon (recovery stays on)**. A new alert can show the icon again.
+Each node still has its own background recovery worker. Updating the script does
+not replace workers that are already running: restart those connections to load
+the change. To stop a connection, use `tunnel-stop -node NAME`; `cc-stop` stops all
+connections and asks for confirmation if CLI sessions are active.
+
 **SSH works, but the HTTP proxy on the VM does not work.**
 The recovery owner shows a proxy failure. It does not restart SSH again and again. On the VM, type `webproxy-status`. Ask your admin to examine tinyproxy: its `Allow` rules, its `ConnectPort` rules, and the internet connection of the VM. An API error (401, 403, 429 or 5xx) after a good connection does not show an SSH problem.
 

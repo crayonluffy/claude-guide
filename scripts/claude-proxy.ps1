@@ -554,7 +554,7 @@ function Invoke-RecoveryWorker {
         $cfg = [IO.File]::ReadAllText($DescriptorPath) | ConvertFrom-Json
         foreach ($k in $script:CONF_KEYS) { if ($null -ne $cfg.$k) { Set-Variable -Scope Script -Name $k -Value $cfg.$k } }
         $grace=if ($null -ne $script:WATCHDOG_STARTUP_GRACE) {$script:WATCHDOG_STARTUP_GRACE} else {20}
-        $desktop=New-RecoveryDesktopContext
+        $desktop=New-RecoveryDesktopContext -Identity $dir
         Write-RecoveryStatus $dir desktop (Get-RecoveryDesktopStatus $desktop)
         Write-RecoveryStatus $dir owner @{ProcessId=$PID;Started="$((Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks)"}
         while (-not (Test-Path (Join-Path $dir 'stopped'))) {
@@ -743,45 +743,141 @@ function Get-RecoveryDesktopMessage {
     }
     return $null
 }
+function Get-RecoveryTraySummary {
+    param([string]$Root)
+    $rows=@(foreach ($dir in Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue) {
+        try {
+            $owner=[IO.File]::ReadAllText((Join-Path $dir.FullName 'owner.json')) | ConvertFrom-Json -ErrorAction Stop
+            $process=Get-Process -Id ([int]$owner.ProcessId) -ErrorAction SilentlyContinue
+            if (-not $process -or "$($process.StartTime.ToUniversalTime().Ticks)" -ne "$($owner.Started)") {continue}
+            $cfg=[IO.File]::ReadAllText((Join-Path $dir.FullName 'descriptor.json')) | ConvertFrom-Json -ErrorAction Stop
+            $phases=@(foreach ($provider in @('claude','codex')) {
+                try {$state=[IO.File]::ReadAllText((Join-Path $dir.FullName "$provider.json")) | ConvertFrom-Json -ErrorAction Stop; "${provider}: $($state.phase)"}
+                catch {"${provider}: checking"}
+            })
+            "$($dir.Name)  |  HTTP $($cfg.HTTP_PORT) / SOCKS $($cfg.SOCKS_PORT)`r`n  $($phases -join ' / ')"
+        } catch { } # A stopping worker or a partially written record is skipped.
+    })
+    if (-not $rows.Count) {return 'No active recovery workers. Start a connection with cc, cx or chrome-proxy.'}
+    return ($rows -join "`r`n`r`n")
+}
 function New-RecoveryDesktopContext {
+    param([string]$Identity)
     $mode=if ($null -eq $script:DESKTOP_NOTIFICATIONS) {'auto'}else{"$script:DESKTOP_NOTIFICATIONS"}
     $ctx=@{Backend='unavailable';Reason='Windows desktop notifications require an interactive Windows session. Linux/macOS use the Bash profile.';LastSubmission='not-tested';PowerShell=$null;Runspace=$null}
     if ($mode -in @('off','0')) {$ctx.Backend='off';$ctx.Reason='Disabled in settings.';return $ctx}
     if ($mode -notin @('auto','1','verbose')) {$ctx.Reason='Use DESKTOP_NOTIFICATIONS=auto, verbose or off.';return $ctx}
     if ($env:OS -ne 'Windows_NT' -or -not [Environment]::UserInteractive) {return $ctx}
     try {
+        # Independent tunnel owners share presentation, scoped to this user's
+        # recovery directory and Windows session. A crashed owner releases its
+        # file lease automatically; another UI thread takes over without SSH changes.
+        $root=Get-RecoveryRoot
+        $ctx.Directory=Get-RecoveryIdentity -Slot ('.desktop-'+(Get-Process -Id $PID).SessionId)
+        $ctx.Source=if ($Identity) {Split-Path -Leaf $Identity} else {'proxy'}
         $ctx.Queue=New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+        $ctx.Commands=New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
         $ctx.Stop=New-Object System.Threading.ManualResetEventSlim($false)
-        $ctx.Sync=[hashtable]::Synchronized(@{Ready=$false;Error='';LastSubmission='not-tested'})
+        $ctx.Sync=[hashtable]::Synchronized(@{Ready=$false;Error='';LastSubmission='not-tested';Leader=$false;Visible=$false;SubmittedCount=0;LastEvent='';StatusOpen=$false})
         $ctx.Runspace=[RunspaceFactory]::CreateRunspace()
         $ctx.Runspace.ApartmentState='STA';$ctx.Runspace.ThreadOptions='ReuseThread';$ctx.Runspace.Open()
         $ctx.PowerShell=[PowerShell]::Create();$ctx.PowerShell.Runspace=$ctx.Runspace
         [void]$ctx.PowerShell.AddScript({
-            param($queue,$stop,$sync)
-            $icon=$null
+            param($queue,$commands,$stop,$sync,$directory,$root,$summaryFunction)
+            $ErrorActionPreference='Stop'
+            $icon=$null;$lease=$null;$menu=$null;$form=$null
+            $nextElection=[datetime]::MinValue
+            Invoke-Expression "function Get-RecoveryTraySummary { $summaryFunction }"
             try {
                 Add-Type -AssemblyName System.Windows.Forms,System.Drawing -ErrorAction Stop
-                $icon=New-Object System.Windows.Forms.NotifyIcon
-                $icon.Icon=[Drawing.SystemIcons]::Information
-                $icon.Text='Proxy recovery: connected'
-                # Visible only after the first alert; kept alive until owner shutdown.
-                $sync.Ready=$true
-                while (-not $stop.Wait(100)) {
+                while (-not $stop.IsSet) {
+                    if (-not $lease -and [datetime]::UtcNow -ge $nextElection) {
+                        $nextElection=[datetime]::UtcNow.AddSeconds(1)
+                        try {$lease=[IO.File]::Open((Join-Path $directory 'tray.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)}
+                        catch [IO.IOException] { }
+                        if ($lease) {
+                            $icon=New-Object System.Windows.Forms.NotifyIcon
+                            $icon.Icon=[Drawing.SystemIcons]::Information
+                            $icon.Text='Claude Proxy - click for connection status'
+                            $icon.Visible=$true
+                            $menu=New-Object System.Windows.Forms.ContextMenuStrip
+                            $statusItem=$menu.Items.Add('Connection status')
+                            $statusItem.add_Click({$commands.Enqueue('status')})
+                            $logsItem=$menu.Items.Add('Open recovery logs')
+                            $logsItem.add_Click({$commands.Enqueue('logs')})
+                            $null=$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+                            $hideItem=$menu.Items.Add('Hide icon (recovery stays on)')
+                            $hideItem.add_Click({$commands.Enqueue('hide')})
+                            $icon.ContextMenuStrip=$menu
+                            $icon.add_MouseClick({param($sender,$eventArgs) if ($eventArgs.Button -eq [Windows.Forms.MouseButtons]::Left) {$commands.Enqueue('status')}})
+                            $sync.Leader=$true
+                        }
+                    }
+                    # Report ready only after the first election attempt.
+                    $sync.Ready=$true
                     $item=$null
                     while ($queue.TryDequeue([ref]$item)) {
-                        $icon.Icon=if ($item.Icon -eq 'Warning') {[Drawing.SystemIcons]::Warning}else{[Drawing.SystemIcons]::Information}
-                        $icon.Text=$item.Tooltip
-                        $icon.Visible=$true
-                        $tip=[Enum]::Parse([System.Windows.Forms.ToolTipIcon],$item.Icon)
-                        $icon.ShowBalloonTip(10000,$item.Title,$item.Body,$tip)
-                        $sync.LastSubmission='submitted'
+                        $dest=Join-Path $directory ($([guid]::NewGuid().ToString('N'))+'.json')
+                        $tmp="$dest.tmp"
+                        try {
+                            [IO.File]::WriteAllText($tmp,($item|ConvertTo-Json -Compress))
+                            [IO.File]::Move($tmp,$dest)
+                            $sync.LastSubmission='queued'
+                        } finally {if ([IO.File]::Exists($tmp)) {[IO.File]::Delete($tmp)}}
+                    }
+                    if ($lease) {
+                        foreach ($file in @(Get-ChildItem -LiteralPath $directory -Filter '*.json' -File | Sort-Object LastWriteTimeUtc,Name | Select-Object -First 32)) {
+                            try {
+                                $notice=[IO.File]::ReadAllText($file.FullName)|ConvertFrom-Json -ErrorAction Stop
+                                # Old or invalid messages must not poison the shared pump.
+                                if ($file.LastWriteTimeUtc -lt [datetime]::UtcNow.AddMinutes(-2) -or $notice.Event -notin @('lost','prolonged','restored','takeover','test') -or $notice.Icon -notin @('Info','Warning')) {continue}
+                                $icon.Icon=if ($notice.Icon -eq 'Warning') {[Drawing.SystemIcons]::Warning}else{[Drawing.SystemIcons]::Information}
+                                $icon.Visible=$true
+                                $title=if ($notice.Source) {"[$($notice.Source)] $($notice.Title)"} else {$notice.Title}
+                                $tip=[Enum]::Parse([System.Windows.Forms.ToolTipIcon],$notice.Icon)
+                                $icon.ShowBalloonTip(10000,$title,$notice.Body,$tip)
+                                $sync.LastSubmission='submitted';$sync.SubmittedCount++;$sync.LastEvent=$notice.Event
+                            } catch {
+                                $sync.LastSubmission='failed'
+                            } # A malformed message never disables recovery notifications.
+                            finally {try {[IO.File]::Delete($file.FullName)} catch { }}
+                        }
+                        $command=''
+                        while ($commands.TryDequeue([ref]$command)) {
+                            switch ($command) {
+                                hide {$icon.Visible=$false}
+                                logs {Start-Process -FilePath explorer.exe -ArgumentList ('"'+$root+'"')}
+                                status {
+                                    if (-not $form -or $form.IsDisposed) {
+                                        $form=New-Object System.Windows.Forms.Form
+                                        $form.Text='Claude Proxy - Connection status'
+                                        $form.Size=New-Object Drawing.Size(620,400)
+                                        $form.StartPosition='CenterScreen'
+                                        $text=New-Object System.Windows.Forms.TextBox
+                                        $text.Multiline=$true;$text.ReadOnly=$true;$text.Dock='Fill';$text.ScrollBars='Vertical'
+                                        $form.Controls.Add($text)
+                                    }
+                                    $text.Text=(Get-RecoveryTraySummary $root)+"`r`n`r`nHide icon keeps automatic recovery running.`r`nUse tunnel-stop -node NAME to stop a node, or cc-stop to stop all connections."
+                                    $form.Show();$form.Activate()
+                                }
+                            }
+                        }
+                        $sync.Visible=$icon.Visible
+                        $sync.StatusOpen=($form -and -not $form.IsDisposed -and $form.Visible)
                     }
                     # This dedicated UI thread owns the tray window and message pump.
                     [System.Windows.Forms.Application]::DoEvents()
+                    $null=$stop.Wait(100)
                 }
             } catch {$sync.Error=$_.Exception.Message;$sync.LastSubmission='failed'}
-            finally {if ($icon) {$icon.Visible=$false;$icon.Dispose()};$sync.Ready=$false}
-        }).AddArgument($ctx.Queue).AddArgument($ctx.Stop).AddArgument($ctx.Sync)
+            finally {
+                if ($form) {$form.Dispose()}
+                if ($icon) {$icon.Visible=$false;$icon.Dispose()}
+                if ($menu) {$menu.Dispose()}
+                if ($lease) {$lease.Dispose()}
+                $sync.Ready=$false;$sync.Leader=$false;$sync.Visible=$false;$sync.StatusOpen=$false
+            }
+        }).AddArgument($ctx.Queue).AddArgument($ctx.Commands).AddArgument($ctx.Stop).AddArgument($ctx.Sync).AddArgument($ctx.Directory).AddArgument($root).AddArgument(${function:Get-RecoveryTraySummary}.ToString())
         $ctx.Async=$ctx.PowerShell.BeginInvoke()
         for ($i=0;$i -lt 50 -and -not $ctx.Sync.Ready -and -not $ctx.Async.IsCompleted;$i++) {Start-Sleep -Milliseconds 100}
         # Only a UI thread that reported ready is a backend; a failed or stuck one is not.
@@ -790,7 +886,7 @@ function New-RecoveryDesktopContext {
             $ctx.LastSubmission='failed'
             throw $why
         }
-        $ctx.Backend='windows-tray';$ctx.Reason='OS taskbar notification; Windows notification settings control visibility.'
+        $ctx.Backend='windows-tray';$ctx.Reason='One shared taskbar icon per Windows session; click for status, right-click to hide. Windows notification settings control alerts.'
     } catch {
         $ctx.Reason="Desktop initialization failed: $($_.Exception.Message)"
         Stop-RecoveryDesktopContext $ctx
@@ -802,6 +898,7 @@ function Send-RecoveryDesktopNotification {
     param($Context,[string]$Event,[string]$Providers,[switch]$Simulation)
     $message=Get-RecoveryDesktopMessage $Event $Providers
     if (-not $message) {return $false}
+    if ($Context.Source) {$message.Source=$Context.Source}
     if ($Simulation) {$message.Title="[SIMULATION] $($message.Title)"}
     try {
         if ($Context.Backend -ne 'windows-tray' -or $Context.Closed -or $Context.Sync.Error) {return $false}
@@ -818,7 +915,7 @@ function Get-RecoveryDesktopStatus {
         if ($Context.Sync.LastSubmission -ne 'not-tested') {$result=$Context.Sync.LastSubmission}
         if ($Context.Sync.Error) {$result='failed';$reason=$Context.Sync.Error}
     }
-    return @{backend=$Context.Backend;submission=$result;reason=$reason}
+    return @{backend=$Context.Backend;submission=$result;reason=$reason;tray_owner=[bool]$Context.Sync.Leader;tray_visible=[bool]$Context.Sync.Visible}
 }
 function Stop-RecoveryDesktopContext {
     param($Context)
