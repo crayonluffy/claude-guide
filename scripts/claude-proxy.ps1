@@ -32,10 +32,14 @@
 # read it, and you choose (and can change) which VM serves it.
 # ============================================================
 
-param([switch]$RecoveryWorker, [string]$RecoveryDescriptor)
+param(
+    [switch]$RecoveryWorker, [string]$RecoveryDescriptor,
+    [switch]$RecoveryPanel, [ValidateSet('connect','reconnect','disconnect')][string]$PanelAction,
+    [string]$PanelSlot, [int]$PanelOwnerId, [string]$PanelOwnerStarted
+)
 $script:RECOVERY_PROFILE = $PSCommandPath
 
-$script:PROFILE_VERSION = '2.13.10'
+$script:PROFILE_VERSION = '2.14.0'
 $script:REPO_RAW     = 'https://raw.githubusercontent.com/crayonluffy/claude-guide/main/scripts'
 $script:PROXY_CONF   = Join-Path $HOME '.claude-proxy.conf.psd1'
 $script:PROFILE_PATH = Join-Path $HOME '.claude-proxy.ps1'   # where proxy-update writes
@@ -56,6 +60,8 @@ $script:SSH_KEY           = ""        # leave blank when SSH_HOST is a config al
 $script:SSH_PORT          = 22
 $script:HTTP_PORT         = 8080       # local HTTP port -> forwarded to the VM proxy (Claude)
 $script:REMOTE_PROXY_PORT = 8888       # tinyproxy port on the VM (webproxy-manager)
+$script:SSH_SOCKS_MODE    = 'dynamic'  # relay forwards SOCKS to an existing remote listener
+$script:REMOTE_SOCKS_PORT = 0
 $script:SOCKS_PORT        = 1080       # local SOCKS5 port (Chrome / other apps)
 
 # Node catalogue (jp / sg / us ...): downloaded by 'proxy-nodes -refresh' from
@@ -63,6 +69,7 @@ $script:SOCKS_PORT        = 1080       # local SOCKS5 port (Chrome / other apps)
 # per node so several regions can be open at once; node i (0-based, catalogue
 # order) listens on NODE_SOCKS_BASE + i.
 $script:NODES_CACHE       = Join-Path $HOME '.claude-proxy.nodes.json'
+$script:GATEWAYS_FILE     = Join-Path $HOME '.claude-proxy.gateways'
 # A plain ssh alias that is not in the node list can be a node too ('cc --node
 # devbox'). It gets a fixed slot from 100 up, saved here as "alias slot" lines.
 $script:LOCAL_NODES       = Join-Path $HOME '.claude-proxy.local-nodes'
@@ -137,7 +144,7 @@ $script:TERMINAL_NOTIFICATIONS='quiet' # quiet, verbose or off; actionable warni
 $script:TUNNEL_LOG=Join-Path $HOME '.claude-proxy-ssh.log'
 
 # --- personal overrides (~\.claude-proxy.conf.psd1) ---------------------------
-$script:CONF_KEYS = @('SSH_HOST','SSH_USER','SSH_KEY','SSH_PORT','HTTP_PORT','REMOTE_PROXY_PORT',
+$script:CONF_KEYS = @('SSH_HOST','SSH_USER','SSH_KEY','SSH_PORT','HTTP_PORT','REMOTE_PROXY_PORT','SSH_SOCKS_MODE','REMOTE_SOCKS_PORT',
                       'SOCKS_PORT','NODE_SOCKS_BASE','NODE_HTTP_BASE','NODE_PORTS','CHROME_EXE','CHROME_BYPASS','TELEMETRY','NODES_FROM','PROXY_DOMAIN','SYNC_SETTINGS','KILLSWITCH','PLAIN_COMMANDS','PROXY_MODE','BANNER','NO_PROXY_EXTRA','TUNNEL_WATCHDOG','WATCHDOG_INTERVAL','WATCHDOG_IDLE_INTERVAL','WATCHDOG_FAILS','WATCHDOG_NOTICE_AFTER','WATCHDOG_PROBE_TIMEOUT','WATCHDOG_PROGRESS_INTERVAL','WATCHDOG_MAX_BACKOFF','WATCHDOG_STARTUP_GRACE','TUNNEL_LOG','DESKTOP_NOTIFICATIONS','TERMINAL_NOTIFICATIONS')
 $script:CONFIG_DEFAULTS = @{}
 foreach ($configKey in $script:CONF_KEYS) {
@@ -170,14 +177,17 @@ function Test-Port {
     param([int]$Port)
     # -State Listen: a port is only "in use" if something actually LISTENS on it.
     # Without it, half-dead connections make a broken tunnel look alive.
-    return ((Get-LoopbackListener $Port).Count -gt 0)
+    # @(): one listener comes back as a single CIM object, and Windows PowerShell 5.1
+    # gives that no .Count. A gateway's forwards listen on 127.0.0.1 only (one
+    # listener); the usual IPv4 + IPv6 pair hid this.
+    return (@(Get-LoopbackListener $Port).Count -gt 0)
 }
 
 # First free port at or after $Start (returns 0 if none within 20).
 function Find-FreePort {
     param([int]$Start)
     for ($p = $Start; $p -lt $Start + 20; $p++) {
-        if (-not (Get-LoopbackListener $p).Count) { return $p }
+        if (-not @(Get-LoopbackListener $p).Count) { return $p }
     }
     return 0
 }
@@ -307,6 +317,40 @@ function Get-RecoveryIdentity {
 # record: written once by whoever started it, read as data. Adopts only while
 # the owner is live; otherwise changes nothing.
 function Test-RecoverySharedProxy { return ($script:PROXY_MODE -eq 'shared') }
+function Get-RecoverySocksRoute {
+    param($Record)
+    if ($null -eq $Record) {
+        $Record=@{SSH_HOST=$script:SSH_HOST;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT;HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT}
+        foreach ($key in @('SSH_SOCKS_MODE','REMOTE_SOCKS_PORT')) {
+            $var=Get-Variable -Name $key -Scope Script -ErrorAction SilentlyContinue
+            if ($var) { $Record[$key]=$var.Value }
+        }
+    }
+    $keys=if ($Record -is [Collections.IDictionary]) { $Record.Keys } else { $Record.PSObject.Properties.Name }
+    $mode=if ($keys -contains 'SSH_SOCKS_MODE') { $Record.SSH_SOCKS_MODE } else { 'dynamic' }
+    $port=if ($keys -contains 'REMOTE_SOCKS_PORT') { $Record.REMOTE_SOCKS_PORT } else { 0 }
+    if ($mode -isnot [string]) { throw 'SSH_SOCKS_MODE must be dynamic or relay.' }
+    if ($mode -ceq 'dynamic' -and "$port" -ceq '0') { return @{SSH_SOCKS_MODE='dynamic';REMOTE_SOCKS_PORT=0} }
+    if ($mode -cne 'relay') { throw 'SSH_SOCKS_MODE must be dynamic (REMOTE_SOCKS_PORT=0) or relay.' }
+    if ($Record.SSH_HOST -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_.-]*\z') { throw 'Relay requires a valid SSH host alias.' }
+    foreach ($p in @($Record.REMOTE_PROXY_PORT,$port)) {
+        if (-not (Test-ProxyNodePortValue $p)) { throw 'Relay requires valid remote HTTP and SOCKS ports from 1 to 65535.' }
+    }
+    if ([int]$port -eq [int]$Record.REMOTE_PROXY_PORT) { throw 'Relay HTTP and SOCKS ports must differ.' }
+    if (-not (Test-ProxyNodePortValue $Record.HTTP_PORT) -or -not (Test-ProxyNodePortValue $Record.SOCKS_PORT) -or [int]$Record.HTTP_PORT -eq [int]$Record.SOCKS_PORT) {
+        throw 'Relay requires different valid local HTTP and SOCKS ports.'
+    }
+    return @{SSH_SOCKS_MODE='relay';REMOTE_SOCKS_PORT=[int]$port}
+}
+function Use-RecoveryDescriptor {
+    param($Record,[string[]]$Keys)
+    $route=Get-RecoverySocksRoute $Record
+    foreach ($key in $Keys) {
+        if ($null -ne $Record.$key) { Set-Variable -Scope Script -Name $key -Value $Record.$key }
+    }
+    $script:SSH_SOCKS_MODE=$route.SSH_SOCKS_MODE
+    $script:REMOTE_SOCKS_PORT=$route.REMOTE_SOCKS_PORT
+}
 function Test-RecoverySharedSocks { param([int]$Port)
     $null=& curl.exe -q -sS -o $(if ($env:OS -eq 'Windows_NT') {'NUL'} else {'/dev/null'}) --connect-timeout 2 --max-time 3 '--noproxy=' '--proxy=' --socks5-hostname "127.0.0.1:$Port" https://api.anthropic.com/ 2>$null
     return ($LASTEXITCODE -eq 0)
@@ -317,10 +361,9 @@ function Use-RecoveryRecord {
     # Read-only: never creates the state directory just to look.
     if (-not $Identity) { $Identity=Join-Path (Get-RecoveryRoot) 'main' }
     if (-not (Test-Path -LiteralPath $Identity) -or -not (Test-RecoveryOwner $Identity)) { return $false }
-    try { $rec=[IO.File]::ReadAllText((Join-Path $Identity 'descriptor.json')) | ConvertFrom-Json -ErrorAction Stop } catch { return $false }
-    foreach ($k in @('SSH_HOST','SSH_USER','SSH_PORT','SSH_KEY','HTTP_PORT','SOCKS_PORT','REMOTE_PROXY_PORT')) {
-        if ($null -ne $rec.$k) { Set-Variable -Scope Script -Name $k -Value $rec.$k }
-    }
+    try { $rec=[IO.File]::ReadAllText((Join-Path $Identity 'descriptor.json')) | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw 'Cannot read the running tunnel descriptor. Inspect its recovery state.' }
+    Use-RecoveryDescriptor $rec @('SSH_HOST','SSH_USER','SSH_PORT','SSH_KEY','HTTP_PORT','SOCKS_PORT','REMOTE_PROXY_PORT')
     return $true
 }
 # Live owners in every state directory: this slot, and any left by 2.7, which
@@ -363,8 +406,11 @@ function Get-RecoveryStatus {
 }
 function Test-RecoveryProcess {
     param([int]$ProcessId,[string]$Started)
-    $p = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
-    return ($p -and $Started -and "$($p.StartTime.ToUniversalTime().Ticks)" -eq $Started)
+    if (-not $Started) {return $false}
+    try {
+        $process=Get-Process -Id $ProcessId -ErrorAction Stop
+        return ("$($process.StartTime.ToUniversalTime().Ticks)" -eq $Started)
+    } catch {return $false} # The process may exit between lookup and reading StartTime.
 }
 function Stop-RecoveryProcess {
     param([int]$ProcessId,[string]$Started)
@@ -418,13 +464,19 @@ function Start-RecoveryOwner {
     return (Start-RecoverySlot 'main')
 }
 function Start-RecoverySlot {
-    param([string]$Slot)
+    param([string]$Slot,[switch]$RequireFreePorts)
+    $null=Get-RecoverySocksRoute
     $dir = Get-RecoveryIdentity -Slot $Slot
     if (Test-RecoveryOwner $dir) {
         if (Test-Path (Join-Path $dir 'stopped')) { throw 'Recovery worker is still stopping; retry after it exits.' }
         return $dir
     }
-    if ($Slot -ne 'main') { Invoke-NodeMigration }
+    if ($RequireFreePorts -or $script:SSH_SOCKS_MODE -eq 'relay') {
+        foreach ($port in @($script:HTTP_PORT,$script:SOCKS_PORT)) {
+            if (Test-Port $port) {throw "Port $port is already in use. Close the app using it and try again."}
+        }
+    }
+    elseif ($Slot -ne 'main') { Invoke-NodeMigration }
     elseif ((Test-Port $script:HTTP_PORT) -or (Test-Port $script:SOCKS_PORT)) {
         # A tunnel from an older profile (ssh on our ports, nothing that heals it) is
         # replaced by one with an owner on the same ports. A foreign program is never touched.
@@ -531,10 +583,20 @@ function Get-RecoverySshHint {
         default { return "ssh to $Server exited without a known reason - see $($script:TUNNEL_LOG)" }
     }
 }
+function Get-RecoverySshForwards { param($Context)
+    $route=Get-RecoverySocksRoute $Context
+    if (-not $Context) { $Context=@{HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT} }
+    if ($route.SSH_SOCKS_MODE -eq 'relay') {
+        $alias=if ($Context.SSH_HOST) { $Context.SSH_HOST } else { $script:SSH_HOST }
+        if (-not (Test-SshAlias $alias)) { throw "Relay SSH alias '$alias' is missing from ~/.ssh/config." }
+        return @('-L',"127.0.0.1:$($Context.HTTP_PORT):127.0.0.1:$($Context.REMOTE_PROXY_PORT)",'-L',"127.0.0.1:$($Context.SOCKS_PORT):127.0.0.1:$($route.REMOTE_SOCKS_PORT)")
+    }
+    return @('-L',"$($Context.HTTP_PORT):127.0.0.1:$($Context.REMOTE_PROXY_PORT)",'-D',"$($Context.SOCKS_PORT)")
+}
 function Start-RecoverySsh {
     param([string]$ErrFile=$script:TUNNEL_LOG)
     $dest = if ($script:SSH_USER) { "$($script:SSH_USER)@$($script:SSH_HOST)" } else { $script:SSH_HOST }
-    $a = @('-N','-C','-L',"$($script:HTTP_PORT):127.0.0.1:$($script:REMOTE_PROXY_PORT)",'-D',"$($script:SOCKS_PORT)",'-o','BatchMode=yes','-o','ConnectTimeout=15','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3','-o','ExitOnForwardFailure=yes','-o','StrictHostKeyChecking=accept-new')
+    $a = @('-N','-C') + @(Get-RecoverySshForwards) + @('-o','BatchMode=yes','-o','ConnectTimeout=15','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3','-o','ExitOnForwardFailure=yes','-o','StrictHostKeyChecking=accept-new')
     if ($script:SSH_KEY) { $a += @('-i',('"'+$script:SSH_KEY+'"'),'-p',"$($script:SSH_PORT)") }
     $a += $dest
     $launch = @{FilePath='ssh';ArgumentList=$a;PassThru=$true;RedirectStandardError=$ErrFile}
@@ -552,9 +614,9 @@ function Invoke-RecoveryWorker {
     $classified=$true; $lastClass=''; $errFile=Join-Path $dir 'ssh.err'; $conflictSeen=''
     try {
         $cfg = [IO.File]::ReadAllText($DescriptorPath) | ConvertFrom-Json
-        foreach ($k in $script:CONF_KEYS) { if ($null -ne $cfg.$k) { Set-Variable -Scope Script -Name $k -Value $cfg.$k } }
+        Use-RecoveryDescriptor $cfg $script:CONF_KEYS
         $grace=if ($null -ne $script:WATCHDOG_STARTUP_GRACE) {$script:WATCHDOG_STARTUP_GRACE} else {20}
-        $desktop=New-RecoveryDesktopContext
+        $desktop=New-RecoveryDesktopContext -Identity $dir
         Write-RecoveryStatus $dir desktop (Get-RecoveryDesktopStatus $desktop)
         Write-RecoveryStatus $dir owner @{ProcessId=$PID;Started="$((Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks)"}
         while (-not (Test-Path (Join-Path $dir 'stopped'))) {
@@ -743,45 +805,1435 @@ function Get-RecoveryDesktopMessage {
     }
     return $null
 }
+# Names shown to people: 'main' is the default connection, a node is its own
+# name as written in the settings, and a chained node reads "sg via jp".
+function Get-RecoveryDisplayName {
+    param([string]$Slot)
+    if (-not $Slot -or $Slot -eq 'main') {return 'Default'}
+    $parts=($Slot -replace '^node-','') -split '-via-',2
+    if ($parts.Count -gt 1) {return "$($parts[0]) via $($parts[1])"}
+    return $parts[0]
+}
+# One record per running connection. Status is Connected, Connecting,
+# Reconnecting or Problem; Detail says why and what to do when the worker knows.
+function Get-RecoveryTrayConnections {
+    param([string]$Root,[switch]$WithSessions)
+    $rows=@(foreach ($dir in Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue) {
+        try {
+            $owner=[IO.File]::ReadAllText((Join-Path $dir.FullName 'owner.json')) | ConvertFrom-Json -ErrorAction Stop
+            $process=Get-Process -Id ([int]$owner.ProcessId) -ErrorAction SilentlyContinue
+            if (-not $process -or "$($process.StartTime.ToUniversalTime().Ticks)" -ne "$($owner.Started)") {continue}
+            $cfg=[IO.File]::ReadAllText((Join-Path $dir.FullName 'descriptor.json')) | ConvertFrom-Json -ErrorAction Stop
+            $phases=@{};$conflict=$false;$outage=0.0
+            foreach ($provider in @('claude','codex')) {
+                $phase='unknown'
+                try {
+                    $healthPath=Join-Path $dir.FullName "$provider.json"
+                    $state=$null
+                    if ([IO.File]::GetLastWriteTimeUtc($healthPath).Ticks -ge [long]$owner.Started) {
+                        $state=[IO.File]::ReadAllText($healthPath) | ConvertFrom-Json -ErrorAction Stop
+                    }
+                    if ($state.failure_kind -eq 'conflict' -and $state.phase -ne 'healthy') {$phase='conflict';$conflict=$true}
+                    elseif ($state.phase) {$phase=[string]$state.phase}
+                    if ($phase -ne 'healthy' -and $state.outage_start -and $state.observed_at) {
+                        $outage=[Math]::Max($outage,[double]$state.observed_at-[double]$state.outage_start)
+                    }
+                } catch {$phase='unknown'}
+                $phases[$provider]=switch ($phase) {healthy {'Connected'} conflict {'Problem'} unknown {'Connecting'} default {'Reconnecting'}}
+            }
+            $status=if ($phases.claude -eq 'Connected' -and $phases.codex -eq 'Connected') {'Connected'}
+                elseif ($phases.Values -contains 'Problem') {'Problem'}
+                elseif ($phases.Values -contains 'Reconnecting') {'Reconnecting'} else {'Connecting'}
+            $detail=''
+            if ($status -ne 'Connected') {
+                # Records older than this worker belong to an earlier run.
+                $extra=@{}
+                foreach ($name in @('takeover','ssh')) {
+                    try {
+                        $path=Join-Path $dir.FullName "$name.json"
+                        if ([IO.File]::GetLastWriteTimeUtc($path).Ticks -ge [long]$owner.Started) {
+                            $extra[$name]=[IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop
+                        }
+                    } catch { }
+                }
+                $taken=$extra['takeover'];$sshClass=[string]$extra['ssh'].class
+                if ($conflict -or $taken.Port) {
+                    $status='Problem'
+                    $detail=if ($taken.Port) {"Port $($taken.Port) is in use by $(if ($taken.Name) {$taken.Name} else {'another program'}). Close it, then reconnect."}
+                        else {'A proxy port is in use by another program. Close it, then reconnect.'}
+                }
+                elseif ($sshClass -eq 'auth') {$status='Problem';$detail='The server refused your SSH key. Load the key (ssh-add), then reconnect.'}
+                elseif ($sshClass -eq 'hostkey') {$status='Problem';$detail="The server's host key changed. Check with your administrator before you trust it."}
+                elseif ($sshClass -eq 'forward') {$status='Problem';$detail='A proxy port is in use by another program. Close it, then reconnect.'}
+                elseif ($sshClass -eq 'network') {$detail='Cannot reach the server. Retrying automatically.'}
+            }
+            $sessions=-1
+            if ($WithSessions) {$sessions=[int](Get-RecoverySessionCount $dir.FullName)}
+            [pscustomobject]@{Slot=$dir.Name;Name=(Get-RecoveryDisplayName $dir.Name)
+                HTTP=$cfg.HTTP_PORT;SOCKS=$cfg.SOCKS_PORT;Claude=$phases.claude;Codex=$phases.codex;Status=$status
+                Detail=$detail;Minutes=[int][Math]::Floor($outage/60);Sessions=$sessions
+                OwnerId=[int]$owner.ProcessId;OwnerStarted=[string]$owner.Started}
+        } catch { } # A stopping worker or a partially written record is skipped.
+    })
+    return $rows
+}
+# One line and one state for the header, the tray tooltip and the tray icon.
+function Get-RecoveryTraySummary {
+    param([object[]]$Connections)
+    $on=@($Connections | Where-Object {$_ -and $_.Status -ne 'Off'})
+    $connected=@($on | Where-Object {$_.Status -eq 'Connected'}).Count
+    $problems=@($on | Where-Object {$_.Status -eq 'Problem'}).Count
+    $state=if (-not $on.Count) {'off'} elseif ($problems) {'problem'} elseif ($connected -lt $on.Count) {'reconnecting'} else {'connected'}
+    $text=if (-not $on.Count) {'Nothing connected'}
+        elseif ($connected -eq $on.Count) {if ($on.Count -eq 1) {'Connected'} else {"All $($on.Count) connected"}}
+        else {"$connected of $($on.Count) connected"}
+    if ($problems -eq 1) {$text+=', 1 problem'} elseif ($problems -gt 1) {$text+=", $problems problems"}
+    return @{State=$state;Text=$text;Connected=$connected;On=$on.Count;Problems=$problems}
+}
+function Get-RecoveryStatusText {
+    param($Route)
+    switch ([string]$Route.Status) {
+        'Connected' {return 'Connected'}
+        'Off' {return 'Off'}
+        'Connecting' {return 'Connecting...'}
+        'Problem' {
+            if ($Route.Detail) {return [string]$Route.Detail}
+            return 'Something is blocking this connection. Open its log for details.'
+        }
+    }
+    $text=if ($Route.Claude -eq 'Connected' -and $Route.Codex -ne 'Connected') {'Codex is reconnecting'}
+        elseif ($Route.Codex -eq 'Connected' -and $Route.Claude -ne 'Connected') {'Claude is reconnecting'}
+        else {'Reconnecting'}
+    if ([int]$Route.Minutes -ge 1) {$text+=" for $([int]$Route.Minutes) min"}
+    if ($Route.Detail) {$text+=". $($Route.Detail)"}
+    return $text
+}
+# The tray icon shows the overall state by shape as well as colour: tick,
+# open arc, exclamation mark, or a hollow ring when nothing is connected.
+function New-RecoveryTrayIcon {
+    param([string]$State='off')
+    Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+    $color=switch ($State) {connected {'#2DA44E'} reconnecting {'#D4A017'} problem {'#D1343B'} default {'#8C959F'}}
+    $bitmap=New-Object Drawing.Bitmap 32,32
+    $g=[Drawing.Graphics]::FromImage($bitmap)
+    $fill=New-Object Drawing.SolidBrush ([Drawing.ColorTranslator]::FromHtml($color))
+    $white=New-Object Drawing.Pen ([Drawing.Color]::White),4
+    $ring=New-Object Drawing.Pen ([Drawing.ColorTranslator]::FromHtml($color)),4
+    try {
+        $g.SmoothingMode=[Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.Clear([Drawing.Color]::Transparent)
+        $white.StartCap=[Drawing.Drawing2D.LineCap]::Round;$white.EndCap=[Drawing.Drawing2D.LineCap]::Round
+        $white.LineJoin=[Drawing.Drawing2D.LineJoin]::Round
+        if ($State -in @('connected','reconnecting','problem')) {$g.FillEllipse($fill,2,2,28,28)}
+        if ($State -eq 'connected') {
+            $g.DrawLine($white,9,17,14,22);$g.DrawLine($white,14,22,23,11)
+        } elseif ($State -eq 'reconnecting') {
+            $g.DrawArc($white,9,9,14,14,300,270)
+        } elseif ($State -eq 'problem') {
+            $g.DrawLine($white,16,8,16,17);$g.FillEllipse([Drawing.Brushes]::White,13,20,6,6)
+        } else {
+            $g.DrawEllipse($ring,5,5,22,22)
+        }
+        # The handle lives as long as the icon; a tray owner keeps four at most.
+        return [Drawing.Icon]::FromHandle($bitmap.GetHicon())
+    } finally {$ring.Dispose();$white.Dispose();$fill.Dispose();$g.Dispose();$bitmap.Dispose()}
+}
+function Get-RecoveryDesktopPalette {
+    param([string]$Theme='system')
+    $dark=$Theme -eq 'dark'
+    if ($Theme -eq 'system') {
+        try {$dark=(Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme -ErrorAction Stop).AppsUseLightTheme -eq 0} catch { }
+    }
+    if ($dark) {return @{Background='#101722';Surface='#192333';Card='#18212F';Stroke='#2B374B';Text='#F0F4FC';Muted='#9BAAC0';Accent='#A1ABFF';AccentWash='#252F52';Hover='#1F2B3F';Green='#71DFB1';GreenWash='#183C34';Amber='#F2C777';AmberWash='#463B27';Red='#FF9A9A';RedWash='#4A2630';NeutralWash='#273246'}}
+    return @{Background='#F5F7FB';Surface='#FFFFFF';Card='#FFFFFF';Stroke='#E2E7F0';Text='#1B263B';Muted='#5C687D';Accent='#4F5BD5';AccentWash='#ECEEFF';Hover='#E9EDF4';Green='#127E5A';GreenWash='#E4F5ED';Amber='#8A5A0B';AmberWash='#FFF2D9';Red='#B3261E';RedWash='#FCE8E6';NeutralWash='#EDF0F5'}
+}
+# @@Name@@ in a XAML text becomes a theme brush that can change while it shows.
+function ConvertTo-RecoveryXaml {
+    param([string]$Xaml,[hashtable]$Palette,[string]$ResourceTag)
+    $brushes=@(foreach ($key in $Palette.Keys) {
+        $Xaml=$Xaml.Replace("@@$key@@","{DynamicResource Proxy$key}")
+        '<SolidColorBrush x:Key="Proxy'+$key+'" Color="'+$Palette[$key]+'"/>'
+    }) -join "`n"
+    if ($ResourceTag) {$Xaml=$Xaml.Replace("<$ResourceTag>","<$ResourceTag>`n$brushes")}
+    return $Xaml
+}
+function New-RecoveryStatusView {
+    param([string]$Theme='system')
+    Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase,WindowsFormsIntegration -ErrorAction Stop
+    $palette=Get-RecoveryDesktopPalette $Theme
+    $xaml=@'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Claude Proxy" Width="420" Height="480" MinWidth="360" MinHeight="320"
+        WindowStartupLocation="Manual" ResizeMode="CanResize" ShowInTaskbar="False" Topmost="True"
+        Background="@@Background@@" Foreground="@@Text@@" FontFamily="Segoe UI" FontSize="14"
+        UseLayoutRounding="True" SnapsToDevicePixels="True" TextOptions.TextFormattingMode="Display">
+ <WindowChrome.WindowChrome><WindowChrome CaptionHeight="46" ResizeBorderThickness="6" GlassFrameThickness="0,0,0,1" CornerRadius="0" UseAeroCaptionButtons="False"/></WindowChrome.WindowChrome>
+ <Window.Resources>
+  <Style x:Key="ProxyFocus">
+   <Setter Property="Control.Template"><Setter.Value><ControlTemplate>
+    <Rectangle Margin="-3" RadiusX="10" RadiusY="10" Stroke="@@Accent@@" StrokeThickness="2"/>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style TargetType="ScrollBar">
+   <Setter Property="Width" Value="8"/><Setter Property="Background" Value="Transparent"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar">
+    <Track x:Name="PART_Track" IsDirectionReversed="True" Orientation="Vertical" Minimum="{TemplateBinding Minimum}" Maximum="{TemplateBinding Maximum}" Value="{TemplateBinding Value}" ViewportSize="{TemplateBinding ViewportSize}">
+     <Track.DecreaseRepeatButton><RepeatButton Command="ScrollBar.PageUpCommand" Focusable="False"><RepeatButton.Template><ControlTemplate TargetType="RepeatButton"><Border Background="Transparent"/></ControlTemplate></RepeatButton.Template></RepeatButton></Track.DecreaseRepeatButton>
+     <Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border x:Name="ThumbBorder" Background="@@Muted@@" Opacity="0.35" CornerRadius="3" Margin="2,0"/><ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="ThumbBorder" Property="Opacity" Value="0.65"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+     <Track.IncreaseRepeatButton><RepeatButton Command="ScrollBar.PageDownCommand" Focusable="False"><RepeatButton.Template><ControlTemplate TargetType="RepeatButton"><Border Background="Transparent"/></ControlTemplate></RepeatButton.Template></RepeatButton></Track.IncreaseRepeatButton>
+    </Track>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="ProxyButton" TargetType="Button">
+   <Setter Property="Foreground" Value="@@Text@@"/><Setter Property="Background" Value="@@Surface@@"/>
+   <Setter Property="BorderBrush" Value="@@Stroke@@"/><Setter Property="BorderThickness" Value="1"/>
+   <Setter Property="Padding" Value="14,6"/><Setter Property="MinHeight" Value="32"/>
+   <Setter Property="FontSize" Value="13"/><Setter Property="FontWeight" Value="SemiBold"/>
+   <Setter Property="FocusVisualStyle" Value="{StaticResource ProxyFocus}"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+    <Grid>
+     <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8"/>
+     <Border x:Name="Tint" Background="{TemplateBinding Foreground}" CornerRadius="8" Opacity="0"/>
+     <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="False"/>
+    </Grid>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Tint" Property="Opacity" Value="0.08"/></Trigger>
+     <Trigger Property="IsPressed" Value="True"><Setter TargetName="Tint" Property="Opacity" Value="0.16"/></Trigger>
+     <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style TargetType="Button" BasedOn="{StaticResource ProxyButton}"/>
+  <Style x:Key="ProxyPrimaryButton" TargetType="Button" BasedOn="{StaticResource ProxyButton}">
+   <Setter Property="Background" Value="@@Accent@@"/><Setter Property="BorderBrush" Value="@@Accent@@"/>
+   <Setter Property="Foreground" Value="@@Background@@"/>
+  </Style>
+  <Style x:Key="ProxyIconButton" TargetType="Button" BasedOn="{StaticResource ProxyButton}">
+   <Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="Transparent"/>
+   <Setter Property="Padding" Value="0"/><Setter Property="Width" Value="34"/><Setter Property="Height" Value="30"/><Setter Property="MinHeight" Value="30"/>
+  </Style>
+  <Style x:Key="ProxyPinButton" TargetType="ToggleButton">
+   <Setter Property="Foreground" Value="@@Muted@@"/><Setter Property="Width" Value="34"/><Setter Property="Height" Value="30"/>
+   <Setter Property="FocusVisualStyle" Value="{StaticResource ProxyFocus}"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToggleButton">
+    <Grid>
+     <Border x:Name="Face" Background="Transparent" CornerRadius="6"/>
+     <Border x:Name="Tint" Background="{TemplateBinding Foreground}" CornerRadius="6" Opacity="0"/>
+     <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+    </Grid>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Tint" Property="Opacity" Value="0.08"/></Trigger>
+     <Trigger Property="IsChecked" Value="True"><Setter TargetName="Face" Property="Background" Value="@@AccentWash@@"/><Setter Property="Foreground" Value="@@Accent@@"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+ </Window.Resources>
+ <Border x:Name="Frame" BorderBrush="@@Stroke@@" BorderThickness="1">
+  <Grid>
+   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+   <Grid Margin="18,8,8,6">
+    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+    <TextBlock Text="Claude Proxy" FontSize="13" FontWeight="SemiBold" Foreground="@@Muted@@" VerticalAlignment="Center"/>
+    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+     <ToggleButton x:Name="PinButton" Style="{StaticResource ProxyPinButton}" AutomationProperties.Name="Keep this window open" WindowChrome.IsHitTestVisibleInChrome="True">
+      <Path Data="M 5,1 L 9,1 L 9,2 L 8.2,2 L 8.2,6 L 10,8 L 10,9 L 7.4,9 L 7.4,13 L 7,14 L 6.6,13 L 6.6,9 L 4,9 L 4,8 L 5.8,6 L 5.8,2 L 5,2 Z" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"/>
+     </ToggleButton>
+     <Button x:Name="MinimizeButton" Style="{StaticResource ProxyIconButton}" ToolTip="Minimize" AutomationProperties.Name="Minimize" WindowChrome.IsHitTestVisibleInChrome="True" Visibility="Collapsed"><Path Data="M 0,0 L 10,0" Stroke="@@Muted@@" StrokeThickness="1.5"/></Button>
+     <Button x:Name="CloseButton" Style="{StaticResource ProxyIconButton}" ToolTip="Close" AutomationProperties.Name="Close" WindowChrome.IsHitTestVisibleInChrome="True"><Path Data="M 0,0 L 9,9 M 9,0 L 0,9" Stroke="@@Muted@@" StrokeThickness="1.5"/></Button>
+    </StackPanel>
+   </Grid>
+   <StackPanel Grid.Row="1" Margin="16,2,16,12" MaxWidth="860">
+    <Border x:Name="Overview" Background="@@NeutralWash@@" CornerRadius="12" Padding="16,13,16,14">
+     <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <Ellipse x:Name="OverviewDot" Width="12" Height="12" Fill="@@Muted@@" Margin="0,6,12,0" VerticalAlignment="Top"/>
+      <StackPanel Grid.Column="1">
+       <TextBlock x:Name="Summary" FontSize="17" FontWeight="SemiBold" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+       <TextBlock x:Name="SummaryDetail" Foreground="@@Muted@@" FontSize="13" Margin="0,3,0,0" TextWrapping="Wrap"/>
+      </StackPanel>
+     </Grid>
+    </Border>
+    <Border x:Name="Notice" Background="@@AccentWash@@" CornerRadius="10" Padding="14,10" Margin="0,8,0,0" Visibility="Collapsed">
+     <TextBlock x:Name="NoticeText" TextWrapping="Wrap" FontSize="13"/>
+    </Border>
+   </StackPanel>
+   <ScrollViewer x:Name="Scroller" Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" CanContentScroll="False" Focusable="False" PanningMode="VerticalOnly" AutomationProperties.Name="Connections">
+    <ScrollViewer.Template><ControlTemplate TargetType="ScrollViewer">
+     <Grid Background="Transparent">
+      <ScrollContentPresenter x:Name="PART_ScrollContentPresenter" CanContentScroll="{TemplateBinding CanContentScroll}" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" Margin="{TemplateBinding Padding}"/>
+      <ScrollBar x:Name="PART_VerticalScrollBar" Orientation="Vertical" HorizontalAlignment="Right" Cursor="Arrow" Minimum="0" Maximum="{TemplateBinding ScrollableHeight}" ViewportSize="{TemplateBinding ViewportHeight}" Value="{Binding VerticalOffset, Mode=OneWay, RelativeSource={RelativeSource TemplatedParent}}" Visibility="{TemplateBinding ComputedVerticalScrollBarVisibility}"/>
+     </Grid>
+    </ControlTemplate></ScrollViewer.Template>
+    <StackPanel x:Name="RowsPanel" Margin="16,0,16,4" MaxWidth="860"/>
+   </ScrollViewer>
+   <Border x:Name="Empty" Grid.Row="2" Background="@@Card@@" BorderBrush="@@Stroke@@" BorderThickness="1" CornerRadius="12" Padding="18,16" Margin="16,0,16,12" MaxWidth="860" VerticalAlignment="Top" Visibility="Collapsed">
+    <StackPanel>
+     <TextBlock x:Name="EmptyTitle" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"/>
+     <TextBlock x:Name="EmptyDetail" Foreground="@@Muted@@" FontSize="13" TextWrapping="Wrap" Margin="0,5,0,12"/>
+     <Button x:Name="EmptyButton" Content="Copy command" HorizontalAlignment="Left"/>
+    </StackPanel>
+   </Border>
+   <Border Grid.Row="3" BorderBrush="@@Stroke@@" BorderThickness="0,1,0,0" Padding="16,10,16,12">
+    <StackPanel MaxWidth="860">
+     <TextBlock x:Name="FooterMessage" FontSize="13" TextWrapping="Wrap" Margin="0,0,0,8" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
+     <DockPanel x:Name="FooterActions" LastChildFill="False">
+      <Button x:Name="ReconnectAllButton" Content="Reconnect all" DockPanel.Dock="Left"/>
+      <Button x:Name="LogsButton" Content="Open logs" DockPanel.Dock="Right"/>
+     </DockPanel>
+     <StackPanel x:Name="FooterConfirm" Visibility="Collapsed">
+      <TextBlock x:Name="FooterConfirmText" TextWrapping="Wrap" FontSize="13"/>
+      <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+       <Button x:Name="FooterYes" Content="Reconnect all" Style="{StaticResource ProxyPrimaryButton}" Margin="0,0,8,0"/>
+       <Button x:Name="FooterNo" Content="Cancel"/>
+      </StackPanel>
+     </StackPanel>
+    </StackPanel>
+   </Border>
+  </Grid>
+ </Border>
+</Window>
+'@
+    $xaml=ConvertTo-RecoveryXaml $xaml $palette 'Window.Resources'
+    $reader=New-Object Xml.XmlNodeReader ([xml]$xaml)
+    try {$window=[Windows.Markup.XamlReader]::Load($reader)} finally {$reader.Close()}
+    [Windows.Forms.Integration.ElementHost]::EnableModelessKeyboardInterop($window)
+    $view=@{Window=$window;Palette=$palette;Theme=$Theme;CanManage=$true;Pinned=$false;Wide=$false
+        Rows=@{};Order=@();Connections=@();Requests=(New-Object Collections.Queue);Jobs=(New-Object Collections.ArrayList)
+        Task=$null;AskingAll=$false;Message='';MessageUntil=[datetime]::MinValue;LayoutDirty=$false;Refresh=$false
+        Saved=@{Width=0.0;Height=0.0;Left=$null;Top=$null;Pinned=$false};Applied=$null
+        ShownAt=[datetime]::MinValue;HiddenAt=[datetime]::MinValue;HiddenBy='';Exiting=$false;Closed=$false
+        Animate=[bool][Windows.SystemParameters]::ClientAreaAnimation;Banner=''}
+    foreach ($name in @('Frame','Overview','OverviewDot','Summary','SummaryDetail','PinButton','MinimizeButton','CloseButton','Notice','NoticeText','Scroller','RowsPanel','Empty','EmptyTitle','EmptyDetail','EmptyButton','FooterMessage','FooterActions','ReconnectAllButton','LogsButton','FooterConfirm','FooterConfirmText','FooterYes','FooterNo')) {$view[$name]=$window.FindName($name)}
+    # Handlers only record what was asked; Step-RecoveryPanel acts on it.
+    $view.CloseButton.add_Click({$view.Requests.Enqueue(@{Kind='hide'})}.GetNewClosure())
+    $view.MinimizeButton.add_Click({$view.Window.WindowState=[Windows.WindowState]::Minimized}.GetNewClosure())
+    $view.PinButton.add_Click({$view.Requests.Enqueue(@{Kind='pin'})}.GetNewClosure())
+    $view.LogsButton.add_Click({$view.Requests.Enqueue(@{Kind='logs'})}.GetNewClosure())
+    $view.ReconnectAllButton.add_Click({$view.Requests.Enqueue(@{Kind='reconnect-all'})}.GetNewClosure())
+    $view.FooterYes.add_Click({$view.Requests.Enqueue(@{Kind='confirm-all'})}.GetNewClosure())
+    $view.FooterNo.add_Click({$view.Requests.Enqueue(@{Kind='cancel-all'})}.GetNewClosure())
+    $view.EmptyButton.add_Click({$view.Requests.Enqueue(@{Kind='copy-command'})}.GetNewClosure())
+    $window.add_PreviewKeyDown({
+        param($sender,$e)
+        if ($e.Key -eq [Windows.Input.Key]::Escape) {$view.Requests.Enqueue(@{Kind='escape'});$e.Handled=$true}
+    }.GetNewClosure())
+    $window.add_Deactivated({$view.Requests.Enqueue(@{Kind='deactivated'})}.GetNewClosure())
+    $window.add_SizeChanged({$view.LayoutDirty=$true}.GetNewClosure())
+    $window.add_StateChanged({
+        # A maximized borderless window extends past the screen edge by its frame.
+        $inset=if ($view.Window.WindowState -eq [Windows.WindowState]::Maximized) {7} else {0}
+        $view.Frame.Margin=New-Object Windows.Thickness $inset
+    }.GetNewClosure())
+    $window.add_Closed({$view.Closed=$true}.GetNewClosure())
+    # Wheel and touchpad input glide to their target instead of jumping a
+    # notch at a time. The list scrolls by pixel, never by whole row.
+    $scroll=@{Viewer=$view.Scroller;Target=0.0;Current=0.0;Animate=$view.Animate
+        Timer=(New-Object Windows.Threading.DispatcherTimer ([Windows.Threading.DispatcherPriority]::Render))}
+    $scroll.Timer.Interval=[TimeSpan]::FromMilliseconds(15)
+    $scroll.Timer.add_Tick({
+        $limit=$scroll.Viewer.ScrollableHeight
+        $scroll.Target=[Math]::Max(0.0,[Math]::Min($limit,$scroll.Target))
+        $gap=$scroll.Target-$scroll.Current
+        if ([Math]::Abs($gap) -lt 0.5) {$scroll.Current=$scroll.Target;$scroll.Timer.Stop()}
+        else {$scroll.Current+=$gap*0.3}
+        $scroll.Viewer.ScrollToVerticalOffset($scroll.Current)
+    }.GetNewClosure())
+    $view.Scroller.add_PreviewMouseWheel({
+        param($sender,$e)
+        $limit=$scroll.Viewer.ScrollableHeight
+        if ($limit -le 0) {return}
+        if (-not $scroll.Timer.IsEnabled) {$scroll.Current=$scroll.Viewer.VerticalOffset;$scroll.Target=$scroll.Current}
+        $scroll.Target=[Math]::Max(0.0,[Math]::Min($limit,$scroll.Target-($e.Delta*0.6)))
+        $e.Handled=$true
+        if ($scroll.Animate) {$scroll.Timer.Start()}
+        else {$scroll.Current=$scroll.Target;$scroll.Viewer.ScrollToVerticalOffset($scroll.Target)}
+    }.GetNewClosure())
+    $view.Scroll=$scroll
+    return $view
+}
+function New-RecoveryStatusRow {
+    param($View,[string]$Slot)
+    $xaml=@'
+<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Background="@@Card@@" BorderBrush="@@Stroke@@" BorderThickness="1" CornerRadius="12" Padding="16,13,16,14" Margin="0,0,0,8">
+ <Grid>
+  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <TextBlock x:Name="Title" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+  <Border x:Name="Badge" Grid.Column="1" Background="@@GreenWash@@" CornerRadius="10" Padding="9,4,10,4" Margin="10,0,0,0" HorizontalAlignment="Right" VerticalAlignment="Center">
+   <StackPanel Orientation="Horizontal">
+    <Grid Width="12" Height="12" Margin="0,0,6,0" VerticalAlignment="Center">
+     <Ellipse x:Name="DotOn" Width="8" Height="8" Fill="@@Green@@"/>
+     <Ellipse x:Name="DotOff" Width="8" Height="8" Stroke="@@Muted@@" StrokeThickness="1.5" Visibility="Collapsed"/>
+     <Path x:Name="DotProblem" Data="M 6,1 L 11.5,11 L 0.5,11 Z" Fill="@@Red@@" Visibility="Collapsed"/>
+     <Path x:Name="DotBusy" Width="12" Height="12" Data="M 6,1.5 A 4.5,4.5 0 1 1 1.5,6" Stroke="@@Amber@@" StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round" RenderTransformOrigin="0.5,0.5" Visibility="Collapsed">
+      <Path.RenderTransform><RotateTransform/></Path.RenderTransform>
+     </Path>
+    </Grid>
+    <TextBlock x:Name="BadgeText" FontSize="12" FontWeight="SemiBold" Foreground="@@Green@@" VerticalAlignment="Center"/>
+   </StackPanel>
+  </Border>
+  <WrapPanel x:Name="Info" Grid.Row="1" Grid.ColumnSpan="2" Margin="0,7,0,0" VerticalAlignment="Center">
+   <StackPanel Orientation="Horizontal" Margin="0,2,18,0">
+    <Ellipse x:Name="ClaudeDot" Width="7" Height="7" Margin="0,1,6,0" VerticalAlignment="Center" Fill="@@Muted@@"/>
+    <TextBlock Text="Claude" Foreground="@@Muted@@" FontSize="13"/>
+    <TextBlock x:Name="Claude" FontSize="13" Margin="5,0,0,0"/>
+   </StackPanel>
+   <StackPanel Orientation="Horizontal" Margin="0,2,18,0">
+    <Ellipse x:Name="CodexDot" Width="7" Height="7" Margin="0,1,6,0" VerticalAlignment="Center" Fill="@@Muted@@"/>
+    <TextBlock Text="Codex" Foreground="@@Muted@@" FontSize="13"/>
+    <TextBlock x:Name="Codex" FontSize="13" Margin="5,0,0,0"/>
+   </StackPanel>
+   <TextBlock x:Name="Ports" Foreground="@@Muted@@" FontSize="13" Margin="0,2,0,0" Visibility="Collapsed"/>
+  </WrapPanel>
+  <TextBlock x:Name="Status" Grid.Row="2" Grid.ColumnSpan="2" FontSize="13" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed"/>
+  <Grid x:Name="Actions" Grid.Row="3" Grid.ColumnSpan="2" Margin="0,12,0,0">
+   <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+   <Button x:Name="Primary" Content="Disconnect" Margin="0,0,8,0"/>
+   <Button x:Name="Reconnect" Grid.Column="1" Content="Reconnect"/>
+   <Button x:Name="More" Grid.Column="3" Padding="0" Width="38" Margin="8,0,0,0" ToolTip="More actions" AutomationProperties.Name="More actions">
+    <StackPanel Orientation="Horizontal">
+     <Ellipse Width="3" Height="3" Margin="1.5,0" Fill="@@Muted@@"/><Ellipse Width="3" Height="3" Margin="1.5,0" Fill="@@Muted@@"/><Ellipse Width="3" Height="3" Margin="1.5,0" Fill="@@Muted@@"/>
+    </StackPanel>
+   </Button>
+  </Grid>
+  <Border x:Name="ConfirmPanel" Grid.Row="4" Grid.ColumnSpan="2" Background="@@AccentWash@@" CornerRadius="10" Padding="14,12" Margin="0,12,0,0" Visibility="Collapsed">
+   <StackPanel>
+    <TextBlock x:Name="ConfirmText" TextWrapping="Wrap" FontSize="13"/>
+    <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+     <Button x:Name="ConfirmYes" Style="{DynamicResource ProxyPrimaryButton}" Margin="0,0,8,0"/>
+     <Button x:Name="ConfirmNo" Content="Cancel"/>
+    </StackPanel>
+   </StackPanel>
+  </Border>
+ </Grid>
+</Border>
+'@
+    foreach ($key in $View.Palette.Keys) {$xaml=$xaml.Replace("@@$key@@","{DynamicResource Proxy$key}")}
+    $root=[Windows.Markup.XamlReader]::Parse($xaml)
+    $row=@{Root=$root;Slot=$Slot;Data=$null;Busy='';Asking='';Error='';ErrorUntil=[datetime]::MinValue;Note='';NoteUntil=[datetime]::MinValue;Spinning=$false;Emphasis=$null;Wide=$null}
+    foreach ($name in @('Title','Badge','BadgeText','DotOn','DotOff','DotProblem','DotBusy','Info','Claude','ClaudeDot','Codex','CodexDot','Ports','Status','Actions','Primary','Reconnect','More','ConfirmPanel','ConfirmText','ConfirmYes','ConfirmNo')) {$row[$name]=$root.FindName($name)}
+    $row.Primary.add_Click({$View.Requests.Enqueue(@{Kind='toggle';Slot=$Slot})}.GetNewClosure())
+    $row.Reconnect.add_Click({$View.Requests.Enqueue(@{Kind='reconnect';Slot=$Slot})}.GetNewClosure())
+    $row.More.add_Click({$View.Requests.Enqueue(@{Kind='more';Slot=$Slot})}.GetNewClosure())
+    $row.ConfirmYes.add_Click({$View.Requests.Enqueue(@{Kind='confirm';Slot=$Slot})}.GetNewClosure())
+    $row.ConfirmNo.add_Click({$View.Requests.Enqueue(@{Kind='cancel';Slot=$Slot})}.GetNewClosure())
+    return $row
+}
+function Update-RecoveryStatusRow {
+    param($View,$Row)
+    $data=$Row.Data
+    if (-not $data) {return}
+    $name=[string]$data.Name
+    $on=$data.Status -ne 'Off'
+    $busy=[string]$Row.Busy
+    $wide=[bool]$View.Wide
+    $manage=[bool]$View.CanManage
+    $asking=[string]$Row.Asking
+    # One badge per connection says what it is doing, by shape, word and colour.
+    $kind='busy';$tone='Amber';$label='Reconnecting'
+    if ($busy -eq 'connect') {$tone='Accent';$label='Connecting...'}
+    elseif ($busy -eq 'reconnect') {$tone='Accent';$label='Reconnecting...'}
+    elseif ($busy) {$tone='Accent';$label='Disconnecting...'}
+    elseif ($data.Status -eq 'Problem') {$kind='problem';$tone='Red';$label='Problem'}
+    elseif ($Row.Error) {$kind='problem';$tone='Red';$label='Failed'}
+    elseif ($data.Status -eq 'Connected') {$kind='on';$tone='Green';$label='Connected'}
+    elseif ($data.Status -eq 'Off') {$kind='off';$tone='Neutral';$label='Off'}
+    elseif ($data.Status -eq 'Connecting') {$label='Connecting'}
+    $ink=if ($tone -eq 'Neutral') {'ProxyMuted'} else {"Proxy$tone"}
+    $Row.Badge.SetResourceReference([Windows.Controls.Border]::BackgroundProperty,"Proxy$($tone)Wash")
+    $Row.BadgeText.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty,$ink)
+    $Row.BadgeText.Text=$label
+    $Row.Root.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty,$(if ($kind -eq 'problem') {'ProxyRed'} else {'ProxyStroke'}))
+    $Row.DotOn.Visibility=if ($kind -eq 'on') {'Visible'} else {'Collapsed'}
+    $Row.DotOff.Visibility=if ($kind -eq 'off') {'Visible'} else {'Collapsed'}
+    $Row.DotProblem.Visibility=if ($kind -eq 'problem') {'Visible'} else {'Collapsed'}
+    $Row.DotBusy.Visibility=if ($kind -eq 'busy') {'Visible'} else {'Collapsed'}
+    $Row.DotBusy.SetResourceReference([Windows.Shapes.Shape]::StrokeProperty,$ink)
+    if (($kind -eq 'busy') -ne $Row.Spinning) {
+        $Row.Spinning=($kind -eq 'busy')
+        $turn=$null
+        if ($Row.Spinning -and $View.Animate) {
+            $turn=New-Object Windows.Media.Animation.DoubleAnimation(0.0,360.0,(New-Object Windows.Duration([TimeSpan]::FromSeconds(1.1))))
+            $turn.RepeatBehavior=[Windows.Media.Animation.RepeatBehavior]::Forever
+        }
+        try {$Row.DotBusy.RenderTransform.BeginAnimation([Windows.Media.RotateTransform]::AngleProperty,$turn)} catch { }
+    }
+    # The line under the name appears only when it adds to the badge: the cause
+    # of a problem, which side is reconnecting, or the result of an action.
+    $text='';$shade='Muted'
+    if ($busy) { }
+    elseif ($Row.Error) {$text=[string]$Row.Error;$shade='Red'}
+    elseif ($Row.Note -and [datetime]::UtcNow -lt $Row.NoteUntil) {$text=[string]$Row.Note}
+    else {
+        $text=Get-RecoveryStatusText $data
+        if ($text -in @('Connected','Off','Connecting...','Reconnecting')) {$text=''}
+        if ($data.Status -eq 'Problem') {$shade='Red'} elseif ($data.Status -eq 'Reconnecting') {$shade='Amber'}
+    }
+    $Row.Title.Text=$name
+    foreach ($provider in @('Claude','Codex')) {
+        $value=[string]$data.$provider
+        $paint=switch ($value) {'Connected' {'ProxyGreen'} 'Reconnecting' {'ProxyAmber'} 'Connecting' {'ProxyAmber'} 'Problem' {'ProxyRed'} default {'ProxyMuted'}}
+        $Row[$provider].Text=$value
+        $Row[$provider].SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty,$paint)
+        $Row["$($provider)Dot"].SetResourceReference([Windows.Shapes.Shape]::FillProperty,$paint)
+    }
+    $Row.Ports.Text=if ($data.HTTP) {"HTTP $($data.HTTP) / SOCKS $($data.SOCKS)"} else {''}
+    $Row.Ports.Visibility=if ($wide -and $data.HTTP) {'Visible'} else {'Collapsed'}
+    $Row.Info.Visibility=if ($on) {'Visible'} else {'Collapsed'}
+    if ($asking) {
+        $n=if ($null -ne $data.Sessions) {[int]$data.Sessions} else {-1}
+        $impact=if ($n -eq 0) {'No Claude or Codex session is using it right now.'}
+            elseif ($asking -eq 'disconnect') {
+                if ($n -gt 1) {"$n open sessions will lose their connection."} elseif ($n -eq 1) {'1 open session will lose its connection.'} else {'Apps using it will lose their connection.'}
+            } else {
+                if ($n -gt 1) {"$n open sessions will pause until it is back."} elseif ($n -eq 1) {'1 open session will pause until it is back.'} else {'Apps using it will pause until it is back.'}
+            }
+        $verb=if ($asking -eq 'disconnect') {'Disconnect'} else {'Reconnect'}
+        $Row.ConfirmText.Text="$verb $($name)? $impact"
+        $Row.ConfirmYes.Content=$verb
+    }
+    $Row.ConfirmPanel.Visibility=if ($asking) {'Visible'} else {'Collapsed'}
+    $Row.Status.Text=$text
+    $Row.Status.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty,"Proxy$shade")
+    $Row.Status.Visibility=if ($text -and -not $asking) {'Visible'} else {'Collapsed'}
+    # Every action is a labelled button on the card. The one that fixes the
+    # card's current state is filled: Connect when off, Reconnect on a problem.
+    $act=if ($on) {'Disconnect'} else {'Connect'}
+    $emphasis=if (-not $on) {'connect'} elseif ($kind -eq 'problem') {'reconnect'} else {''}
+    if ($Row.Emphasis -ne $emphasis) {
+        $Row.Emphasis=$emphasis
+        $Row.Primary.SetResourceReference([Windows.FrameworkElement]::StyleProperty,$(if ($emphasis -eq 'connect') {'ProxyPrimaryButton'} else {'ProxyButton'}))
+        $Row.Reconnect.SetResourceReference([Windows.FrameworkElement]::StyleProperty,$(if ($emphasis -eq 'reconnect') {'ProxyPrimaryButton'} else {'ProxyButton'}))
+    }
+    $Row.Primary.Content=$act
+    $Row.Primary.IsEnabled=-not $busy
+    $Row.Reconnect.IsEnabled=-not $busy
+    $Row.Reconnect.Visibility=if ($on) {'Visible'} else {'Collapsed'}
+    $Row.Actions.Visibility=if ($manage -and -not $asking) {'Visible'} else {'Collapsed'}
+    # A wide card puts its actions beside the details instead of under them.
+    if ($Row.Wide -ne $wide) {
+        $Row.Wide=$wide
+        [Windows.Controls.Grid]::SetRow($Row.Actions,$(if ($wide) {1} else {3}))
+        [Windows.Controls.Grid]::SetColumn($Row.Actions,$(if ($wide) {1} else {0}))
+        [Windows.Controls.Grid]::SetColumnSpan($Row.Actions,$(if ($wide) {1} else {2}))
+        [Windows.Controls.Grid]::SetColumnSpan($Row.Info,$(if ($wide) {1} else {2}))
+        if ($wide) {
+            $Row.Actions.Margin=New-Object Windows.Thickness 16,8,0,0
+            $Row.Actions.HorizontalAlignment=[Windows.HorizontalAlignment]::Right
+        } else {
+            $Row.Actions.Margin=New-Object Windows.Thickness 0,12,0,0
+            $Row.Actions.HorizontalAlignment=[Windows.HorizontalAlignment]::Stretch
+        }
+    }
+    $state=if ($text) {"$label. $text"} else {$label}
+    [Windows.Automation.AutomationProperties]::SetName($Row.Primary,"$act $name")
+    [Windows.Automation.AutomationProperties]::SetHelpText($Row.Primary,$state)
+    [Windows.Automation.AutomationProperties]::SetName($Row.Reconnect,"Reconnect $name")
+    [Windows.Automation.AutomationProperties]::SetName($Row.More,"More actions for $name")
+}
+function Update-RecoveryStatusFooter {
+    param($View)
+    $onCount=@($View.Connections | Where-Object {$_ -and $_.Status -ne 'Off'}).Count
+    if (-not $onCount) {$View.AskingAll=$false}
+    $asking=[bool]$View.AskingAll
+    $View.FooterActions.Visibility=if ($asking) {'Collapsed'} else {'Visible'}
+    $View.FooterConfirm.Visibility=if ($asking) {'Visible'} else {'Collapsed'}
+    $View.ReconnectAllButton.Visibility=if ($View.CanManage) {'Visible'} else {'Hidden'}
+    $View.ReconnectAllButton.IsEnabled=($onCount -gt 0 -and -not $View.Task -and -not $View.Jobs.Count)
+    $what=if ($onCount -eq 1) {'the connection'} else {"all $onCount connections"}
+    $View.FooterConfirmText.Text="Reconnect $($what)? Open sessions pause until each one is back."
+    if ($View.Message -and [datetime]::UtcNow -ge $View.MessageUntil) {$View.Message=''}
+    $View.FooterMessage.Text=[string]$View.Message
+    $View.FooterMessage.Visibility=if ($View.Message) {'Visible'} else {'Collapsed'}
+}
+# Narrow stacks each card's actions under its details; from 560 px they sit
+# beside them and the card also shows the ports.
+function Set-RecoveryStatusLayout {
+    param($View,[double]$Width=0)
+    if ($Width -le 0) {$Width=if ($View.Window.ActualWidth -gt 0) {$View.Window.ActualWidth} else {$View.Window.Width}}
+    $wide=$Width -ge 560
+    if ($wide -eq $View.Wide) {return}
+    $View.Wide=$wide
+    foreach ($row in @($View.Rows.Values)) {Update-RecoveryStatusRow $View $row}
+    Update-RecoveryStatusFooter $View
+}
+function Update-RecoveryStatusView {
+    param($View,[object[]]$Connections)
+    $palette=Get-RecoveryDesktopPalette $View.Theme
+    if ($palette.Background -ne $View.Palette.Background) {
+        $converter=New-Object Windows.Media.BrushConverter
+        foreach ($key in $palette.Keys) {$View.Window.Resources["Proxy$key"]=$converter.ConvertFromString($palette[$key])}
+        $View.Palette=$palette
+    }
+    $rows=@($Connections | Where-Object {$_ -and $_.Slot})
+    $View.Connections=$rows
+    $order=@($rows | ForEach-Object {[string]$_.Slot})
+    foreach ($slot in @($View.Rows.Keys)) {
+        if ($order -notcontains $slot) {$View.Rows.Remove($slot)}
+    }
+    foreach ($data in $rows) {
+        $slot=[string]$data.Slot
+        $row=$View.Rows[$slot]
+        if (-not $row) {$row=New-RecoveryStatusRow $View $slot;$View.Rows[$slot]=$row}
+        $row.Data=$data
+        if ($data.Status -eq 'Off') {$row.Asking=''}
+        Update-RecoveryStatusRow $View $row
+    }
+    # Rows are updated in place, so the list keeps its scroll position and focus.
+    if (($order -join '|') -ne ($View.Order -join '|')) {
+        $View.RowsPanel.Children.Clear()
+        foreach ($slot in $order) {$null=$View.RowsPanel.Children.Add($View.Rows[$slot].Root)}
+        $View.Order=$order
+    }
+    $summary=Get-RecoveryTraySummary $rows
+    $View.Summary.Text=$summary.Text
+    $tone=switch ($summary.State) {'connected' {'Green'} 'reconnecting' {'Amber'} 'problem' {'Red'} default {'Neutral'}}
+    $View.Overview.SetResourceReference([Windows.Controls.Border]::BackgroundProperty,"Proxy$($tone)Wash")
+    $View.OverviewDot.SetResourceReference([Windows.Shapes.Shape]::FillProperty,$(if ($tone -eq 'Neutral') {'ProxyMuted'} else {"Proxy$tone"}))
+    $detail=switch ($summary.State) {
+        'connected' {'A dropped connection reconnects automatically.'}
+        'reconnecting' {'Reconnecting automatically. Nothing to do yet.'}
+        'problem' {'See the connection marked Problem below.'}
+        default {if ($rows.Count -and $View.CanManage) {'Choose Connect on a connection below.'} else {''}}
+    }
+    $View.SummaryDetail.Text=[string]$detail
+    $View.SummaryDetail.Visibility=if ($detail) {'Visible'} else {'Collapsed'}
+    if ($rows.Count) {
+        $View.Empty.Visibility='Collapsed';$View.Scroller.Visibility='Visible'
+    } else {
+        $View.Scroller.Visibility='Collapsed';$View.Empty.Visibility='Visible'
+        if ($View.CanManage) {
+            $View.EmptyTitle.Text='No connections set up yet'
+            $View.EmptyDetail.Text='Run  proxy-nodes -refresh  in PowerShell to add them.'
+            $View.EmptyButton.Visibility='Visible'
+        } else {
+            $View.EmptyTitle.Text='No connection is running'
+            $View.EmptyDetail.Text='Your administrator manages the shared proxy on this PC.'
+            $View.EmptyButton.Visibility='Collapsed'
+        }
+    }
+    $note=if ($View.Banner) {[string]$View.Banner}
+        elseif (-not $View.CanManage) {'Managed by your administrator. You can see the status here but not change it.'} else {''}
+    $View.NoticeText.Text=$note
+    $View.Notice.Visibility=if ($note) {'Visible'} else {'Collapsed'}
+    Set-RecoveryStatusLayout $View
+    Update-RecoveryStatusFooter $View
+}
+function New-RecoveryMenu {
+    param([object[]]$Items,[string]$Theme='system')
+    Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase -ErrorAction Stop
+    $xaml=@'
+<ContextMenu xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Placement="MousePoint"
+ FontFamily="Segoe UI" FontSize="14" MinWidth="230" Background="@@Surface@@" Foreground="@@Text@@" BorderBrush="@@Stroke@@">
+ <ContextMenu.Resources>
+  <Style TargetType="MenuItem">
+   <Setter Property="Foreground" Value="@@Text@@"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="MenuItem">
+    <Border x:Name="Row" Background="Transparent" Padding="10,7" CornerRadius="6">
+     <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="20"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <ContentPresenter ContentSource="Icon" HorizontalAlignment="Left" VerticalAlignment="Center"/>
+      <ContentPresenter Grid.Column="1" ContentSource="Header" RecognizesAccessKey="False" VerticalAlignment="Center"/>
+      <TextBlock Grid.Column="2" Text="{TemplateBinding InputGestureText}" Foreground="@@Muted@@" FontSize="12" Margin="24,0,0,0" VerticalAlignment="Center"/>
+     </Grid>
+    </Border>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Row" Property="Background" Value="@@Hover@@"/></Trigger>
+     <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.5"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="{x:Static MenuItem.SeparatorStyleKey}" TargetType="Separator">
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Separator">
+    <Border Height="1" Background="@@Stroke@@" Margin="8,4"/>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+ </ContextMenu.Resources>
+ <ContextMenu.Template><ControlTemplate TargetType="ContextMenu">
+  <Border Margin="8" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="5">
+   <Border.Effect><DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.22"/></Border.Effect>
+   <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+  </Border>
+ </ControlTemplate></ContextMenu.Template>
+</ContextMenu>
+'@
+    $xaml=ConvertTo-RecoveryXaml $xaml (Get-RecoveryDesktopPalette $Theme) 'ContextMenu.Resources'
+    $menu=[Windows.Markup.XamlReader]::Parse($xaml)
+    foreach ($entry in $Items) {
+        if (-not $entry) {continue}
+        if ($entry.Separator) {$null=$menu.Items.Add((New-Object Windows.Controls.Separator));continue}
+        $item=New-Object Windows.Controls.MenuItem
+        $item.Header=[string]$entry.Header;$item.Tag=[string]$entry.Tag
+        if ($entry.Hint) {$item.InputGestureText=[string]$entry.Hint}
+        if ($entry.ContainsKey('Enabled')) {$item.IsEnabled=[bool]$entry.Enabled}
+        if ($entry.Bold) {$item.FontWeight=[Windows.FontWeights]::SemiBold}
+        if ($entry.Dot) {
+            $dot=New-Object Windows.Shapes.Ellipse
+            $dot.Width=8;$dot.Height=8
+            $dot.SetResourceReference([Windows.Shapes.Shape]::FillProperty,"Proxy$($entry.Dot)")
+            $item.Icon=$dot
+        }
+        [Windows.Automation.AutomationProperties]::SetName($item,"$($entry.Header) $($entry.Hint)".Trim())
+        $null=$menu.Items.Add($item)
+    }
+    # The comma keeps PowerShell from unrolling the menu into its items.
+    return ,$menu
+}
+# Right-click menu: every connection with its state, then the panel actions.
+# Choosing a connection opens the panel on it; nothing is dropped from here.
+function New-RecoveryTrayMenu {
+    param([object[]]$Connections,[string]$Theme='system')
+    $rows=@($Connections | Where-Object {$_ -and $_.Slot})
+    $items=@()
+    foreach ($row in $rows) {
+        $dot=switch ([string]$row.Status) {'Connected' {'Green'} 'Problem' {'Red'} 'Off' {'Muted'} default {'Amber'}}
+        $items+=@{Header=[string]$row.Name;Hint=[string]$row.Status;Dot=$dot;Tag="toggle:$($row.Slot)"}
+    }
+    if ($items.Count) {$items+=@{Separator=$true}}
+    $on=@($rows | Where-Object {$_.Status -ne 'Off'}).Count
+    $items+=@{Header='Open Claude Proxy';Tag='status';Bold=$true}
+    $items+=@{Header='Reconnect all';Tag='reconnect-all';Enabled=($on -gt 0)}
+    $items+=@{Header='Open logs';Tag='logs'}
+    $items+=@{Separator=$true}
+    $items+=@{Header='Reset window size';Tag='reset'}
+    $items+=@{Header='Hide tray icon';Tag='hide'}
+    return ,(New-RecoveryMenu -Items $items -Theme $Theme)
+}
+# A tray menu closes on a click elsewhere only while its thread owns the active
+# window, so a 1 px transparent window holds the focus for as long as it is open.
+function Show-RecoveryTrayMenu {
+    param($Menu)
+    try {
+        $anchor=New-Object Windows.Window
+        $anchor.WindowStyle=[Windows.WindowStyle]::None;$anchor.AllowsTransparency=$true
+        $anchor.Background=[Windows.Media.Brushes]::Transparent;$anchor.ResizeMode=[Windows.ResizeMode]::NoResize
+        $anchor.ShowInTaskbar=$false;$anchor.Topmost=$true;$anchor.Width=1;$anchor.Height=1
+        $opened=[Diagnostics.Stopwatch]::StartNew()
+        $anchor.add_Deactivated({if ($opened.ElapsedMilliseconds -gt 200) {$Menu.IsOpen=$false}}.GetNewClosure())
+        $Menu.add_Closed({try {$anchor.Close()} catch { }}.GetNewClosure())
+        $anchor.Show()
+        $null=$anchor.Activate()
+    } catch { } # Without the anchor the menu still opens; it then closes on a choice or Esc.
+    $Menu.IsOpen=$true
+}
+# Connections for the tray menu: the running ones, plus the ones the panel last
+# listed as off (the tray thread cannot read the settings itself).
+function Get-RecoveryTrayRoutes {
+    param([string]$Root,[string]$Directory)
+    $rows=@(Get-RecoveryTrayConnections $Root)
+    $seen=@{}
+    foreach ($row in $rows) {$seen[[string]$row.Slot]=$true}
+    try {
+        $cached=[IO.File]::ReadAllText((Join-Path $Directory 'routes.cache')) | ConvertFrom-Json -ErrorAction Stop
+        foreach ($entry in @($cached)) {
+            $slot=[string]$entry.Slot
+            if ($slot -notmatch '^(main|node-[A-Za-z0-9][A-Za-z0-9._-]*)$' -or $seen.ContainsKey($slot)) {continue}
+            $seen[$slot]=$true
+            $rows+=[pscustomobject]@{Slot=$slot;Name=(Get-RecoveryDisplayName $slot);Status='Off';Claude='Off';Codex='Off';Detail='';Minutes=0;Sessions=0}
+        }
+    } catch { } # No panel has run yet: only running connections are listed.
+    return @($rows | Sort-Object Slot)
+}
+
+function Get-RecoveryPanelRoutes {
+    $active=@(Get-RecoveryTrayConnections (Get-RecoveryRoot) -WithSessions)
+    if (Test-RecoverySharedProxy) {return $active}
+    $catalogue=@(Get-ProxyNodes)
+    $names=@($catalogue | Where-Object {Test-NodeProvisioned $_.Host} | ForEach-Object {$_.Name})
+    $names+=@(Get-ChildItem -LiteralPath (Get-RecoveryRoot) -Directory -Filter 'node-*' -ErrorAction SilentlyContinue |
+        Where-Object {Test-Path -LiteralPath (Join-Path $_.FullName 'descriptor.json')} | ForEach-Object {$_.Name.Substring(5)})
+    $names+=@($script:NODE_PORTS.Keys)
+    $slots=@('main')+@($names | Where-Object {$_ -match '^[A-Za-z0-9][A-Za-z0-9._-]*$'} | Sort-Object -Unique | ForEach-Object {"node-$_"})
+    $bySlot=@{}
+    foreach ($route in $active) {$bySlot[$route.Slot]=$route}
+    foreach ($slot in $slots) {
+        if ($bySlot.ContainsKey($slot)) {continue}
+        if ($slot -ne 'main') {
+            $name=$slot.Substring(5)
+            $node=$catalogue | Where-Object {$_.Name -eq $name -or (-not $_.Gateway -and $_.Alias -eq $name)} | Select-Object -First 1
+            if ($node) {
+                if ($node.Name -ne $name -or -not (Test-NodeProvisioned $node.Host)) {continue}
+            } elseif (-not (Test-SshAlias $name)) {continue}
+        }
+        $bySlot[$slot]=[pscustomobject]@{Slot=$slot;Name=(Get-RecoveryDisplayName $slot)
+            Status='Off';Claude='Off';Codex='Off';Detail='';Minutes=0;Sessions=0}
+    }
+    foreach ($slot in $bySlot.Keys | Sort-Object) {$bySlot[$slot]}
+}
+
+function Invoke-RecoveryPanelAction {
+    param([ValidateSet('connect','reconnect','disconnect')][string]$Action,[string]$Slot,[int]$OwnerId,[string]$OwnerStarted)
+    if ($Slot -notmatch '^(main|node-[A-Za-z0-9][A-Za-z0-9._-]*)$') {throw 'Choose a valid connection.'}
+    if (Test-RecoverySharedProxy) {throw 'This PC uses a shared proxy managed by its administrator.'}
+    if (-not (Test-RecoveryOperation)) {
+        Invoke-RecoveryOperation -Operation 'Invoke-RecoveryPanelAction' -Parameters $PSBoundParameters
+        return
+    }
+    $dir=Join-Path (Get-RecoveryRoot) $Slot
+    if ($Action -eq 'connect') {
+        if (Test-RecoveryOwner $dir) {return 'This connection is already on.'}
+        if (-not $script:TUNNEL_WATCHDOG) {throw 'Automatic recovery is off. Turn it on with proxy-config, then try again.'}
+        if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) {throw 'OpenSSH Client is missing. Install it in Windows Optional Features, then try again.'}
+        if ($Slot -eq 'main') {
+            Assert-ProxyRestartPorts @{Slot='main';HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT}
+            $null=Start-RecoverySlot 'main' -RequireFreePorts
+        } else {
+            $name=$Slot.Substring(5)
+            if ((Get-NodeSlot $name) -ne $Slot) {throw 'This connection is no longer in your settings.'}
+            $catalogue=Find-ProxyNode $name
+            if ($catalogue -and -not (Confirm-NodeAlias $catalogue)) {throw 'The SSH settings for this connection could not be prepared.'}
+            $context=Get-NodeContext $name
+            if (-not $context) {throw 'This connection could not use its configured ports.'}
+            Assert-ProxyRestartPorts $context
+            $null=Use-NodeContext $context {Start-RecoverySlot $Slot -RequireFreePorts}
+        }
+    } else {
+        $current=Get-RecoveryStatus $dir owner
+        if ($current.ProcessId -ne $OwnerId -or $current.Started -ne $OwnerStarted -or -not (Test-RecoveryOwner $dir)) {
+            throw 'This connection changed a moment ago. Try again.'
+        }
+        if ($Action -eq 'reconnect') {
+            # Hold the operation lock across stop/start, using the same ports
+            # and SSH settings the running worker was using.
+            $descriptor=Get-RecoveryStatus $dir descriptor
+            if (-not $descriptor.HTTP_PORT -or -not $descriptor.SOCKS_PORT) {throw 'Could not read the running connection settings.'}
+            Use-RecoveryDescriptor $descriptor $script:CONF_KEYS
+            Assert-ProxyRestartPorts @{Slot=$Slot;HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT}
+            $ssh=Get-RecoveryStatus $dir sshpid
+            $ownedSsh=0
+            if ($ssh.Pid -and (Test-RecoveryProcess $ssh.Pid $ssh.Started)) {$ownedSsh=$ssh.Pid}
+            $conflict=Test-RecoveryPortConflict $ownedSsh
+            if ($conflict) {throw "Port $($conflict.Port) is already in use. Close the app using it and try again."}
+        }
+        Stop-RecoveryOwner $dir
+        if ($Action -eq 'disconnect') {return 'Turned off.'}
+        $null=Start-RecoverySlot $Slot -RequireFreePorts
+    }
+    if (-not (Test-RecoveryOwner $dir)) {throw 'The connection did not start. Open its log for details.'}
+    return 'Started.'
+}
+
+function Start-RecoveryPanelProcess {
+    param([string]$ProfilePath)
+    if (-not $ProfilePath -or -not (Test-Path -LiteralPath $ProfilePath)) {throw 'The installed proxy script could not be found.'}
+    $engine=Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') {'pwsh.exe'} else {'powershell.exe'})
+    Start-Process -FilePath $engine -WindowStyle Hidden -ArgumentList @('-NoProfile','-STA','-ExecutionPolicy','Bypass','-File',('"' + $ProfilePath + '"'),'-RecoveryPanel')
+}
+# Open the panel, optionally with something to do (toggle a connection,
+# reconnect all, reset the window). A panel that is already running answers at
+# once; otherwise one is started and reads the same request.
+function Send-RecoveryPanelRequest {
+    param([string]$Directory,[string]$ProfilePath,[string]$Kind='show',[string]$Slot='')
+    if ($Kind -ne 'show') {
+        $dest=Join-Path $Directory 'panel.request'
+        $tmp="$dest.$([guid]::NewGuid().ToString('N'))"
+        try {
+            [IO.File]::WriteAllText($tmp,(@{Kind=$Kind;Slot=$Slot} | ConvertTo-Json -Compress))
+            if ([IO.File]::Exists($dest)) {[IO.File]::Delete($dest)}
+            [IO.File]::Move($tmp,$dest)
+        } finally {if ([IO.File]::Exists($tmp)) {[IO.File]::Delete($tmp)}}
+    }
+    $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $signal=$null;$running=$false
+    try {
+        $running=[Threading.EventWaitHandle]::TryOpenExisting("Local\ClaudeProxyPanel-$sid",[ref]$signal)
+        if ($running) {$null=$signal.Set()}
+    } catch {$running=$false}
+    finally {if ($signal) {$signal.Dispose()}}
+    if (-not $running) {Start-RecoveryPanelProcess $ProfilePath;return}
+    # Windows lets only the process that received the click hand over the
+    # foreground, so the caller activates the panel window once it shows.
+    try {
+        $panel=[int]([IO.File]::ReadAllText((Join-Path $Directory 'panel.pid')).Trim())
+        Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop
+        for ($i=0;$i -lt 10;$i++) {
+            Start-Sleep -Milliseconds 40
+            try {[Microsoft.VisualBasic.Interaction]::AppActivate($panel);break} catch { }
+        }
+    } catch { }
+}
+function Receive-RecoveryPanelRequest {
+    param([string]$Directory)
+    $path=Join-Path $Directory 'panel.request'
+    try {
+        if (-not [IO.File]::Exists($path)) {return $null}
+        $fresh=[IO.File]::GetLastWriteTimeUtc($path) -ge [datetime]::UtcNow.AddSeconds(-30)
+        $text=[IO.File]::ReadAllText($path)
+        [IO.File]::Delete($path)
+        if (-not $fresh) {return $null}   # A request nobody picked up is not acted on later.
+        $request=$text | ConvertFrom-Json -ErrorAction Stop
+        $kind=[string]$request.Kind;$slot=[string]$request.Slot
+        if ($kind -notin @('toggle','reconnect-all','reset')) {return $null}
+        if ($kind -eq 'toggle' -and $slot -notmatch '^(main|node-[A-Za-z0-9][A-Za-z0-9._-]*)$') {return $null}
+        return @{Kind=$kind;Slot=$slot}
+    } catch {return $null}
+}
+
+function New-RecoveryPanelShortcut {
+    $apps=[Environment]::GetFolderPath('Programs')
+    if (-not $apps) {throw 'Windows could not locate the Start menu folder.'}
+    $path=Join-Path $apps 'Claude Proxy.lnk'
+    $shell=New-Object -ComObject WScript.Shell
+    $shortcut=$shell.CreateShortcut($path)
+    $shortcut.TargetPath=Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') {'pwsh.exe'} else {'powershell.exe'})
+    $shortcut.Arguments='-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $script:PROFILE_PATH + '" -RecoveryPanel'
+    $shortcut.WorkingDirectory=$HOME
+    $shortcut.Description='See Claude Proxy connections and turn them on or off'
+    $shortcut.Save()
+    return $path
+}
+
+# Window size, position and pin are kept per user next to the recovery records.
+function Get-RecoveryPanelState {
+    $state=@{Width=0.0;Height=0.0;Left=$null;Top=$null;Pinned=$false}
+    try {
+        $saved=[IO.File]::ReadAllText((Join-Path (Get-RecoveryRoot) 'panel.json')) | ConvertFrom-Json -ErrorAction Stop
+        foreach ($key in @('Width','Height','Left','Top')) {
+            if ($saved.$key -is [ValueType] -and $saved.$key -isnot [bool]) {$state[$key]=[double]$saved.$key}
+        }
+        $state.Pinned=($saved.Pinned -eq $true)
+    } catch { }
+    return $state
+}
+function Save-RecoveryPanelState {
+    param([hashtable]$State)
+    try {[IO.File]::WriteAllText((Join-Path (Get-RecoveryRoot) 'panel.json'),($State | ConvertTo-Json -Compress))} catch { }
+}
+# Where the panel opens. A saved size and position are used while the header
+# can still be reached; otherwise the panel fits its content and sits next to
+# the tray, on whichever edge the taskbar is on.
+function Resolve-RecoveryPanelBounds {
+    param([hashtable]$Saved,[hashtable]$WorkArea,[hashtable]$Screen,[double]$ContentHeight=420)
+    $minWidth=360.0;$minHeight=320.0;$gap=12.0
+    $sized=$Saved -and $Saved.Width -ge $minWidth -and $Saved.Height -ge $minHeight
+    $width=if ($sized) {[double]$Saved.Width} else {420.0}
+    $height=if ($sized) {[double]$Saved.Height} else {[Math]::Max($minHeight,[double]$ContentHeight)}
+    if ($Saved -and $null -ne $Saved.Left -and $null -ne $Saved.Top) {
+        $width=[Math]::Min($width,[Math]::Max($minWidth,[double]$Screen.Width))
+        $height=[Math]::Min($height,[Math]::Max($minHeight,[double]$Screen.Height))
+        $left=[double]$Saved.Left;$top=[double]$Saved.Top
+        $right=[double]$Screen.Left+[double]$Screen.Width;$bottom=[double]$Screen.Top+[double]$Screen.Height
+        if ($left+$width-80 -ge $Screen.Left -and $left+80 -le $right -and $top -ge $Screen.Top -and $top+48 -le $bottom) {
+            if (-not $sized -and $top+$height -gt $bottom) {$top=[Math]::Max([double]$Screen.Top,$bottom-$height)}
+            return @{Left=$left;Top=$top;Width=$width;Height=$height;Restored=$true}
+        }
+    }
+    $width=[Math]::Min($width,[Math]::Max($minWidth,[double]$WorkArea.Width-2*$gap))
+    $height=[Math]::Min($height,[Math]::Max($minHeight,[double]$WorkArea.Height-2*$gap))
+    $left=if ($WorkArea.Left -gt 0) {[double]$WorkArea.Left+$gap} else {[double]$WorkArea.Left+[double]$WorkArea.Width-$width-$gap}
+    $top=if ($WorkArea.Top -gt 0) {[double]$WorkArea.Top+$gap} else {[double]$WorkArea.Top+[double]$WorkArea.Height-$height-$gap}
+    return @{Left=$left;Top=$top;Width=$width;Height=$height;Restored=$false}
+}
+function Get-RecoveryPanelContentHeight {
+    param($View,[double]$Width=420)
+    try {
+        $content=$View.Window.Content
+        $content.Measure((New-Object Windows.Size($Width,[double]::PositiveInfinity)))
+        $height=$content.DesiredSize.Height
+        if ($height -gt 0) {return [Math]::Ceiling($height)+2}
+    } catch { }
+    return 190.0+124.0*[Math]::Max(1,$View.Rows.Count)
+}
+function Set-RecoveryPanelBounds {
+    param($View)
+    $window=$View.Window
+    $work=[Windows.SystemParameters]::WorkArea
+    $area=@{Left=$work.Left;Top=$work.Top;Width=$work.Width;Height=$work.Height}
+    $screen=@{Left=[Windows.SystemParameters]::VirtualScreenLeft;Top=[Windows.SystemParameters]::VirtualScreenTop
+        Width=[Windows.SystemParameters]::VirtualScreenWidth;Height=[Windows.SystemParameters]::VirtualScreenHeight}
+    $width=if ($View.Saved.Width -ge 360 -and $View.Saved.Height -ge 320) {[double]$View.Saved.Width} else {420.0}
+    Set-RecoveryStatusLayout $View $width
+    $bounds=Resolve-RecoveryPanelBounds $View.Saved $area $screen (Get-RecoveryPanelContentHeight $View $width)
+    if ($window.WindowState -ne [Windows.WindowState]::Normal) {$window.WindowState=[Windows.WindowState]::Normal}
+    $window.Width=$bounds.Width;$window.Height=$bounds.Height;$window.Left=$bounds.Left;$window.Top=$bounds.Top
+    $View.Applied=$bounds
+}
+# Only what the user changed is remembered: a panel that was never resized
+# keeps fitting its content, and one that was never moved stays by the tray.
+function Save-RecoveryPanelBounds {
+    param($View)
+    $window=$View.Window;$saved=$View.Saved
+    if ($window.IsVisible) {
+        $now=$null
+        if ($window.WindowState -eq [Windows.WindowState]::Normal) {
+            $now=@{Left=$window.Left;Top=$window.Top;Width=$window.ActualWidth;Height=$window.ActualHeight}
+        } else {
+            $rect=$window.RestoreBounds
+            if (-not $rect.IsEmpty) {$now=@{Left=$rect.Left;Top=$rect.Top;Width=$rect.Width;Height=$rect.Height}}
+        }
+        $was=$View.Applied
+        if ($now) {
+            if (-not $was -or $saved.Width -gt 0 -or [Math]::Abs($now.Width-$was.Width) -gt 1 -or [Math]::Abs($now.Height-$was.Height) -gt 1) {
+                $saved.Width=[double]$now.Width;$saved.Height=[double]$now.Height
+            }
+            if (-not $was -or $null -ne $saved.Left -or [Math]::Abs($now.Left-$was.Left) -gt 1 -or [Math]::Abs($now.Top-$was.Top) -gt 1) {
+                $saved.Left=[double]$now.Left;$saved.Top=[double]$now.Top
+            }
+        }
+    }
+    $saved.Pinned=[bool]$View.Pinned
+    Save-RecoveryPanelState $saved
+}
+# Unpinned, the panel is a flyout: on top, no taskbar button, and it closes on
+# Esc or a click elsewhere. Pinned, it is an ordinary window that stays open.
+function Set-RecoveryPanelPin {
+    param($View,[bool]$Pinned)
+    $View.Pinned=$Pinned
+    $View.PinButton.IsChecked=$Pinned
+    $View.Window.ShowInTaskbar=$Pinned
+    $View.Window.Topmost=-not $Pinned
+    $View.MinimizeButton.Visibility=if ($Pinned) {'Visible'} else {'Collapsed'}
+    $View.PinButton.ToolTip=if ($Pinned) {'Unpin: close when you click elsewhere'} else {'Pin: keep this window open'}
+}
+function Show-RecoveryPanelWindow {
+    param($View)
+    $window=$View.Window
+    if (-not $window.IsVisible) {
+        Set-RecoveryPanelBounds $View
+        $window.Show()
+        $View.ShownAt=[datetime]::UtcNow
+    }
+    if ($window.WindowState -eq [Windows.WindowState]::Minimized) {$window.WindowState=[Windows.WindowState]::Normal}
+    $null=$window.Activate()
+    if ($View.Order.Count -and $View.CanManage) {$null=$View.Rows[$View.Order[0]].Primary.Focus()}
+    $View.Refresh=$true
+}
+# Whether the panel is the window in use right now.
+function Test-RecoveryPanelActive {
+    param($View)
+    return [bool]$View.Window.IsActive
+}
+function Hide-RecoveryPanelWindow {
+    param($View,[string]$Reason='close')
+    if (-not $View.Window.IsVisible) {return}
+    Save-RecoveryPanelBounds $View
+    $View.AskingAll=$false
+    foreach ($row in @($View.Rows.Values)) {
+        if ($row.Asking) {$row.Asking='';Update-RecoveryStatusRow $View $row}
+    }
+    $View.Window.Hide()
+    $View.HiddenAt=[datetime]::UtcNow;$View.HiddenBy=$Reason
+}
+# Runs the action in the background with the installed script, which takes the
+# same operation lock and makes the same checks as the commands.
+function Start-RecoveryPanelTask {
+    param([hashtable]$Job)
+    $shell=[PowerShell]::Create()
+    $null=$shell.AddCommand($script:RECOVERY_PROFILE).AddParameter('PanelAction',$Job.Action).AddParameter('PanelSlot',$Job.Slot).AddParameter('PanelOwnerId',[int]$Job.OwnerId).AddParameter('PanelOwnerStarted',[string]$Job.OwnerStarted)
+    return @{PowerShell=$shell;Async=$shell.BeginInvoke()}
+}
+function Add-RecoveryPanelJob {
+    param($View,$Row,[string]$Action)
+    $Row.Busy=$Action;$Row.Asking='';$Row.Error='';$Row.Note=''
+    $null=$View.Jobs.Add(@{Action=$Action;Slot=[string]$Row.Slot;OwnerId=[int]$Row.Data.OwnerId;OwnerStarted=[string]$Row.Data.OwnerStarted})
+    Update-RecoveryStatusRow $View $Row
+}
+# One pass of the panel: act on what was clicked, collect a finished action,
+# start the next one. Actions run one at a time, in the order they were asked.
+function Step-RecoveryPanel {
+    param($View)
+    if ($View.LayoutDirty) {$View.LayoutDirty=$false;Set-RecoveryStatusLayout $View}
+    while ($View.Requests.Count) {
+        $request=$View.Requests.Dequeue()
+        $kind=[string]$request.Kind;$slot=[string]$request.Slot
+        $row=$null
+        if ($slot) {$row=$View.Rows[$slot]}
+        $on=$row -and $row.Data -and $row.Data.Status -ne 'Off'
+        if ($kind -eq 'show') {
+            # A click on the tray icon while the panel is open closes it: the click
+            # first takes the focus away, so the panel is not opened again.
+            $justClosed=$View.HiddenBy -eq 'deactivate' -and ([datetime]::UtcNow-$View.HiddenAt).TotalMilliseconds -lt 500
+            if ($request.Then -or -not $justClosed) {Show-RecoveryPanelWindow $View}
+            if ($request.Then) {$View.Requests.Enqueue($request.Then)}
+        }
+        elseif ($kind -eq 'hide') {Hide-RecoveryPanelWindow $View 'close'}
+        elseif ($kind -eq 'deactivated') {
+            # The event only records that the focus left at some moment. The panel
+            # closes when it is still in the background now, so a passing focus
+            # change cannot close it and discard a question it is asking.
+            if (-not $View.Pinned -and $View.Window.IsVisible -and -not (Test-RecoveryPanelActive $View) -and ([datetime]::UtcNow-$View.ShownAt).TotalMilliseconds -gt 250) {
+                Hide-RecoveryPanelWindow $View 'deactivate'
+            }
+        }
+        elseif ($kind -eq 'escape') {
+            $open=@($View.Rows.Values | Where-Object {$_.Asking})
+            if ($open.Count -or $View.AskingAll) {
+                $View.AskingAll=$false
+                foreach ($item in $open) {$item.Asking='';Update-RecoveryStatusRow $View $item;$null=$item.Primary.Focus()}
+                Update-RecoveryStatusFooter $View
+            } elseif (-not $View.Pinned) {Hide-RecoveryPanelWindow $View 'close'}
+        }
+        elseif ($kind -eq 'pin') {
+            Set-RecoveryPanelPin $View (-not $View.Pinned)
+            Save-RecoveryPanelBounds $View
+        }
+        elseif ($kind -eq 'reset') {
+            $View.Saved.Width=0.0;$View.Saved.Height=0.0;$View.Saved.Left=$null;$View.Saved.Top=$null
+            Save-RecoveryPanelState $View.Saved
+            if ($View.Window.IsVisible) {Set-RecoveryPanelBounds $View} else {Show-RecoveryPanelWindow $View}
+        }
+        elseif ($kind -eq 'logs') {Start-Process -FilePath explorer.exe -ArgumentList ('"'+(Get-RecoveryRoot)+'"')}
+        elseif ($kind -eq 'copy-command') {
+            try {[Windows.Clipboard]::SetText('proxy-nodes -refresh');$View.Message='Copied. Paste it into PowerShell.'}
+            catch {$View.Message='Could not copy. Type: proxy-nodes -refresh'}
+            $View.MessageUntil=[datetime]::UtcNow.AddSeconds(6)
+            Update-RecoveryStatusFooter $View
+        }
+        elseif ($kind -eq 'reconnect-all') {
+            if (-not $View.CanManage) {
+                $View.Message='This PC uses a shared proxy managed by its administrator.';$View.MessageUntil=[datetime]::UtcNow.AddSeconds(8)
+            } elseif (@($View.Connections | Where-Object {$_.Status -ne 'Off'}).Count) {
+                foreach ($item in @($View.Rows.Values | Where-Object {$_.Asking})) {$item.Asking='';Update-RecoveryStatusRow $View $item}
+                $View.AskingAll=$true
+            }
+            Update-RecoveryStatusFooter $View
+            if ($View.AskingAll) {$null=$View.FooterNo.Focus()}
+        }
+        elseif ($kind -eq 'confirm-all') {
+            # Only an answer to the question on screen starts the reconnects.
+            $asked=[bool]$View.AskingAll
+            $View.AskingAll=$false
+            if ($asked -and $View.CanManage) {
+                foreach ($name in $View.Order) {
+                    $item=$View.Rows[$name]
+                    if ($item -and -not $item.Busy -and $item.Data.Status -ne 'Off') {Add-RecoveryPanelJob $View $item 'reconnect'}
+                }
+            }
+            Update-RecoveryStatusFooter $View
+        }
+        elseif ($kind -eq 'cancel-all') {
+            $View.AskingAll=$false
+            Update-RecoveryStatusFooter $View
+            $null=$View.ReconnectAllButton.Focus()
+        }
+        elseif (-not $row) { }   # The connection is no longer listed.
+        elseif ($kind -eq 'toggle') {
+            if (-not $View.CanManage) {
+                $View.Message='This PC uses a shared proxy managed by its administrator.';$View.MessageUntil=[datetime]::UtcNow.AddSeconds(8)
+                Update-RecoveryStatusFooter $View
+            } elseif (-not $row.Busy) {
+                foreach ($item in @($View.Rows.Values | Where-Object {$_.Asking})) {$item.Asking='';Update-RecoveryStatusRow $View $item}
+                $View.AskingAll=$false
+                if ($on) {
+                    # Disconnecting can drop live sessions, so it is confirmed on the card.
+                    $row.Asking='disconnect'
+                    Update-RecoveryStatusRow $View $row
+                    $null=$row.ConfirmNo.Focus()
+                } else {Add-RecoveryPanelJob $View $row 'connect'}
+                Update-RecoveryStatusFooter $View
+                $row.Root.BringIntoView()
+            } else {Update-RecoveryStatusRow $View $row}
+        }
+        elseif ($kind -eq 'reconnect') {
+            if ($View.CanManage -and $on -and -not $row.Busy) {
+                foreach ($item in @($View.Rows.Values | Where-Object {$_.Asking})) {$item.Asking='';Update-RecoveryStatusRow $View $item}
+                $View.AskingAll=$false
+                $row.Asking='reconnect'
+                Update-RecoveryStatusRow $View $row
+                Update-RecoveryStatusFooter $View
+                $null=$row.ConfirmNo.Focus()
+            }
+        }
+        elseif ($kind -eq 'confirm') {
+            $action=[string]$row.Asking
+            if ($action -and $View.CanManage -and $on -and -not $row.Busy) {Add-RecoveryPanelJob $View $row $action}
+            else {$row.Asking='';Update-RecoveryStatusRow $View $row}
+            Update-RecoveryStatusFooter $View
+            $null=$row.More.Focus()
+        }
+        elseif ($kind -eq 'cancel') {
+            $row.Asking=''
+            Update-RecoveryStatusRow $View $row
+            $null=$row.Primary.Focus()
+        }
+        elseif ($kind -eq 'more') {
+            $address=if ($row.Data.HTTP) {"127.0.0.1:$($row.Data.HTTP)"} else {''}
+            $menu=New-RecoveryMenu -Theme $View.Theme -Items @(
+                @{Header='Copy proxy address';Tag='copy';Hint=$address;Enabled=[bool]$address}
+                @{Header='View log';Tag='log'}
+            )
+            foreach ($entry in $menu.Items) {
+                if ($entry -is [Windows.Controls.MenuItem]) {
+                    $entry.add_Click({param($sender,$e) $View.Requests.Enqueue(@{Kind=[string]$sender.Tag;Slot=$slot})}.GetNewClosure())
+                }
+            }
+            $menu.PlacementTarget=$row.More
+            $menu.Placement=[Windows.Controls.Primitives.PlacementMode]::Bottom
+            $menu.IsOpen=$true
+        }
+        elseif ($kind -eq 'copy') {
+            if ($row.Data.HTTP) {
+                $address="http://127.0.0.1:$($row.Data.HTTP)"
+                try {[Windows.Clipboard]::SetText($address);$row.Note="Copied $address"} catch {$row.Note='Could not copy the address.'}
+                $row.NoteUntil=[datetime]::UtcNow.AddSeconds(4)
+                Update-RecoveryStatusRow $View $row
+            }
+        }
+        elseif ($kind -eq 'log') {
+            $log=Join-Path (Join-Path (Get-RecoveryRoot) $slot) 'events.log'
+            if (Test-Path -LiteralPath $log) {Start-Process -FilePath notepad.exe -ArgumentList ('"'+$log+'"')}
+            else {
+                $row.Note='No log yet for this connection.';$row.NoteUntil=[datetime]::UtcNow.AddSeconds(4)
+                Update-RecoveryStatusRow $View $row
+            }
+        }
+    }
+    if ($View.Task -and $View.Task.Async.IsCompleted) {
+        $task=$View.Task;$View.Task=$null
+        $failed=''
+        try {$null=$task.PowerShell.EndInvoke($task.Async)}
+        catch {$failed=[string]$_.Exception.GetBaseException().Message;if (-not $failed) {$failed='The action failed. Open the log for details.'}}
+        finally {$task.PowerShell.Dispose()}
+        $done=$View.Rows[[string]$task.Job.Slot]
+        if ($done) {
+            # A failure stays on the row long enough to read; a new action clears it.
+            $done.Busy='';$done.Error=$failed;$done.ErrorUntil=[datetime]::UtcNow.AddSeconds(30)
+            Update-RecoveryStatusRow $View $done
+        } elseif ($failed) {$View.Message=$failed;$View.MessageUntil=[datetime]::UtcNow.AddSeconds(8)}
+        $View.Refresh=$true
+        Update-RecoveryStatusFooter $View
+    }
+    if (-not $View.Task -and $View.Jobs.Count) {
+        $job=$View.Jobs[0];$View.Jobs.RemoveAt(0)
+        try {
+            $task=Start-RecoveryPanelTask $job
+            $task.Job=$job
+            $View.Task=$task
+        } catch {
+            $failedRow=$View.Rows[[string]$job.Slot]
+            if ($failedRow) {
+                $failedRow.Busy='';$failedRow.Error=[string]$_.Exception.GetBaseException().Message
+                $failedRow.ErrorUntil=[datetime]::UtcNow.AddSeconds(30)
+                Update-RecoveryStatusRow $View $failedRow
+            }
+        }
+        Update-RecoveryStatusFooter $View
+    }
+    $now=[datetime]::UtcNow
+    foreach ($item in @($View.Rows.Values | Where-Object {($_.Note -and $now -ge $_.NoteUntil) -or ($_.Error -and $now -ge $_.ErrorUntil)})) {
+        if ($now -ge $item.NoteUntil) {$item.Note=''}
+        if ($now -ge $item.ErrorUntil) {$item.Error=''}
+        Update-RecoveryStatusRow $View $item
+    }
+}
+
+# The panel process. The first click starts it; closing only hides the window,
+# so the next click shows it at once. It exits after ten minutes out of sight.
+function Show-RecoveryPanel {
+    $scope=Get-RecoveryIdentity -Slot ('.desktop-'+(Get-Process -Id $PID).SessionId)
+    $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $activate=New-Object Threading.EventWaitHandle($false,'AutoReset',("Local\ClaudeProxyPanel-$sid"))
+    $lease=$null;$timer=$null;$view=$null
+    try {
+        try {$lease=[IO.File]::Open((Join-Path $scope 'panel.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)}
+        catch [IO.IOException] {$null=$activate.Set();return}
+        [IO.File]::WriteAllText((Join-Path $scope 'panel.pid'),"$PID")
+        $view=New-RecoveryStatusView
+        $view.CanManage=-not (Test-RecoverySharedProxy)
+        $view.Saved=Get-RecoveryPanelState
+        Set-RecoveryPanelPin $view ([bool]$view.Saved.Pinned)
+        Update-RecoveryStatusView $view @(Get-RecoveryPanelRoutes)
+        # Alt+F4 and the taskbar's Close hide the window like the Close button.
+        $view.Window.add_Closing({
+            param($sender,$e)
+            if (-not $view.Exiting) {$e.Cancel=$true;$view.Requests.Enqueue(@{Kind='hide'})}
+        })
+        $view.Requests.Enqueue(@{Kind='show';Then=(Receive-RecoveryPanelRequest $scope)})
+        $state=@{NextRefresh=[datetime]::UtcNow.AddSeconds(2);IdleSince=[datetime]::UtcNow;Cache=''}
+        $timer=New-Object Windows.Threading.DispatcherTimer
+        $timer.Interval=[TimeSpan]::FromMilliseconds(50)
+        $timer.add_Tick({
+            try {
+                if ($activate.WaitOne(0)) {$view.Requests.Enqueue(@{Kind='show';Then=(Receive-RecoveryPanelRequest $scope)})}
+                Step-RecoveryPanel $view
+                $now=[datetime]::UtcNow
+                $working=[bool]($view.Task -or $view.Jobs.Count)
+                $visible=$view.Window.IsVisible
+                if ($view.Refresh -or (($visible -or $working) -and $now -ge $state.NextRefresh)) {
+                    $view.Refresh=$false;$state.NextRefresh=$now.AddSeconds(2)
+                    $routes=@(Get-RecoveryPanelRoutes)
+                    Update-RecoveryStatusView $view $routes
+                    # The tray menu lists these, including the ones that are off.
+                    $cache=ConvertTo-Json -InputObject @($routes | ForEach-Object {@{Slot=[string]$_.Slot}}) -Compress
+                    if ($cache -ne $state.Cache) {
+                        [IO.File]::WriteAllText((Join-Path $scope 'routes.cache'),$cache)
+                        $state.Cache=$cache
+                    }
+                }
+                if ($visible -or $working) {$state.IdleSince=$now}
+                elseif (($now-$state.IdleSince).TotalMinutes -ge 10) {
+                    $view.Exiting=$true
+                    $timer.Stop()
+                    [Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvokeShutdown([Windows.Threading.DispatcherPriority]::Normal)
+                }
+            } catch {
+                $view.Message=[string]$_.Exception.GetBaseException().Message
+                $view.MessageUntil=[datetime]::UtcNow.AddSeconds(8)
+                try {Update-RecoveryStatusFooter $view} catch { }
+            }
+        })
+        $timer.Start()
+        [Windows.Threading.Dispatcher]::Run()
+    } finally {
+        if ($timer) {$timer.Stop()}
+        if ($view) {
+            $view.Exiting=$true
+            if ($view.Scroll) {$view.Scroll.Timer.Stop()}
+            if ($view.Task) {try {$view.Task.PowerShell.Dispose()} catch { }}
+        }
+        if ($lease) {
+            try {[IO.File]::Delete((Join-Path $scope 'panel.pid'))} catch { }
+            $lease.Dispose()
+        }
+        $activate.Dispose()
+    }
+}
+
 function New-RecoveryDesktopContext {
+    param([string]$Identity)
     $mode=if ($null -eq $script:DESKTOP_NOTIFICATIONS) {'auto'}else{"$script:DESKTOP_NOTIFICATIONS"}
     $ctx=@{Backend='unavailable';Reason='Windows desktop notifications require an interactive Windows session. Linux/macOS use the Bash profile.';LastSubmission='not-tested';PowerShell=$null;Runspace=$null}
     if ($mode -in @('off','0')) {$ctx.Backend='off';$ctx.Reason='Disabled in settings.';return $ctx}
     if ($mode -notin @('auto','1','verbose')) {$ctx.Reason='Use DESKTOP_NOTIFICATIONS=auto, verbose or off.';return $ctx}
     if ($env:OS -ne 'Windows_NT' -or -not [Environment]::UserInteractive) {return $ctx}
     try {
+        # Independent tunnel owners share presentation, scoped to this user's
+        # recovery directory and Windows session. A crashed owner releases its
+        # file lease automatically; another UI thread takes over without SSH changes.
+        $root=Get-RecoveryRoot
+        $ctx.Directory=Get-RecoveryIdentity -Slot ('.desktop-'+(Get-Process -Id $PID).SessionId)
+        $ctx.Source=if ($Identity) {Split-Path -Leaf $Identity} else {'proxy'}
         $ctx.Queue=New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+        $ctx.Commands=New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
         $ctx.Stop=New-Object System.Threading.ManualResetEventSlim($false)
-        $ctx.Sync=[hashtable]::Synchronized(@{Ready=$false;Error='';LastSubmission='not-tested'})
+        $ctx.Sync=[hashtable]::Synchronized(@{Ready=$false;Error='';ViewError='';LastSubmission='not-tested';Leader=$false;Visible=$false;SubmittedCount=0;LastEvent='';MenuOpen=$false;TrayState=''})
+        # The tray thread has its own runspace, so it is given the functions it calls.
+        $trayFunctions=@{}
+        foreach ($name in @('Get-RecoveryDisplayName','Get-RecoveryTrayConnections','Get-RecoveryTraySummary','Get-RecoveryTrayRoutes','New-RecoveryTrayIcon','Get-RecoveryDesktopPalette','ConvertTo-RecoveryXaml','New-RecoveryMenu','New-RecoveryTrayMenu','Show-RecoveryTrayMenu','Start-RecoveryPanelProcess','Send-RecoveryPanelRequest')) {
+            $trayFunctions[$name]=(Get-Command -Name $name -CommandType Function -ErrorAction Stop).ScriptBlock.ToString()
+        }
         $ctx.Runspace=[RunspaceFactory]::CreateRunspace()
         $ctx.Runspace.ApartmentState='STA';$ctx.Runspace.ThreadOptions='ReuseThread';$ctx.Runspace.Open()
         $ctx.PowerShell=[PowerShell]::Create();$ctx.PowerShell.Runspace=$ctx.Runspace
         [void]$ctx.PowerShell.AddScript({
-            param($queue,$stop,$sync)
-            $icon=$null
+            param($queue,$commands,$stop,$sync,$directory,$root,$profilePath,$viewFunctions)
+            $ErrorActionPreference='Stop'
+            $icon=$null;$lease=$null;$menu=$null
+            $icons=@{};$shown='';$nextSummary=[datetime]::MinValue
+            $nextElection=[datetime]::MinValue
+            foreach ($name in $viewFunctions.Keys) {Invoke-Expression "function $name { $($viewFunctions[$name]) }"}
             try {
                 Add-Type -AssemblyName System.Windows.Forms,System.Drawing -ErrorAction Stop
-                $icon=New-Object System.Windows.Forms.NotifyIcon
-                $icon.Icon=[Drawing.SystemIcons]::Information
-                $icon.Text='Proxy recovery: connected'
-                # Visible only after the first alert; kept alive until owner shutdown.
-                $sync.Ready=$true
-                while (-not $stop.Wait(100)) {
+                while (-not $stop.IsSet) {
+                    if (-not $lease -and [datetime]::UtcNow -ge $nextElection) {
+                        $nextElection=[datetime]::UtcNow.AddSeconds(1)
+                        try {$lease=[IO.File]::Open((Join-Path $directory 'tray.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)}
+                        catch [IO.IOException] { }
+                        if ($lease) {
+                            $icon=New-Object System.Windows.Forms.NotifyIcon
+                            # The icon and its tooltip show the overall state; see the refresh below.
+                            try {$icons['off']=New-RecoveryTrayIcon 'off'} catch {$icons['off']=[Drawing.SystemIcons]::Information}
+                            $icon.Icon=$icons['off'];$shown='off'
+                            $icon.Text='Claude Proxy'
+                            $icon.Visible=$true
+                            $nextSummary=[datetime]::MinValue
+                            $icon.add_MouseClick({
+                                param($sender,$eventArgs)
+                                if ($eventArgs.Button -eq 'Left') {$commands.Enqueue('status')}
+                                if ($eventArgs.Button -eq 'Right') {$commands.Enqueue('menu')}
+                            })
+                            $sync.Leader=$true
+                        }
+                    }
+                    # Report ready only after the first election attempt.
+                    $sync.Ready=$true
                     $item=$null
                     while ($queue.TryDequeue([ref]$item)) {
-                        $icon.Icon=if ($item.Icon -eq 'Warning') {[Drawing.SystemIcons]::Warning}else{[Drawing.SystemIcons]::Information}
-                        $icon.Text=$item.Tooltip
-                        $icon.Visible=$true
-                        $tip=[Enum]::Parse([System.Windows.Forms.ToolTipIcon],$item.Icon)
-                        $icon.ShowBalloonTip(10000,$item.Title,$item.Body,$tip)
-                        $sync.LastSubmission='submitted'
+                        $dest=Join-Path $directory ($([guid]::NewGuid().ToString('N'))+'.json')
+                        $tmp="$dest.tmp"
+                        try {
+                            [IO.File]::WriteAllText($tmp,($item|ConvertTo-Json -Compress))
+                            [IO.File]::Move($tmp,$dest)
+                            $sync.LastSubmission='queued'
+                        } finally {if ([IO.File]::Exists($tmp)) {[IO.File]::Delete($tmp)}}
+                    }
+                    if ($lease) {
+                        if ([datetime]::UtcNow -ge $nextSummary) {
+                            $nextSummary=[datetime]::UtcNow.AddSeconds(2)
+                            try {
+                                $summary=Get-RecoveryTraySummary @(Get-RecoveryTrayConnections $root)
+                                $state=[string]$summary.State
+                                if (-not $icons.ContainsKey($state)) {$icons[$state]=New-RecoveryTrayIcon $state}
+                                if ($shown -ne $state) {$icon.Icon=$icons[$state];$shown=$state}
+                                # Windows limits a tray tooltip to 63 characters.
+                                $tooltip="Claude Proxy - $($summary.Text)"
+                                if ($tooltip.Length -gt 63) {$tooltip=$tooltip.Substring(0,63)}
+                                if ($icon.Text -ne $tooltip) {$icon.Text=$tooltip}
+                                $sync.TrayState=$state
+                            } catch {$sync.ViewError=$_.Exception.Message}
+                        }
+                        foreach ($file in @(Get-ChildItem -LiteralPath $directory -Filter '*.json' -File | Sort-Object LastWriteTimeUtc,Name | Select-Object -First 32)) {
+                            try {
+                                $notice=[IO.File]::ReadAllText($file.FullName)|ConvertFrom-Json -ErrorAction Stop
+                                # Old or invalid messages must not poison the shared pump.
+                                if ($file.LastWriteTimeUtc -lt [datetime]::UtcNow.AddMinutes(-2) -or $notice.Event -notin @('lost','prolonged','restored','takeover','test') -or $notice.Icon -notin @('Info','Warning')) {continue}
+                                $icon.Visible=$true
+                                $nextSummary=[datetime]::MinValue
+                                # The same name the panel shows, not the internal slot.
+                                $source=if ($notice.Source -and $notice.Source -ne 'proxy') {Get-RecoveryDisplayName ([string]$notice.Source)} else {''}
+                                $title=if ($source) {"${source}: $($notice.Title)"} else {$notice.Title}
+                                $tip=[Enum]::Parse([System.Windows.Forms.ToolTipIcon],$notice.Icon)
+                                $icon.ShowBalloonTip(10000,$title,$notice.Body,$tip)
+                                $sync.LastSubmission='submitted';$sync.SubmittedCount++;$sync.LastEvent=$notice.Event
+                            } catch {
+                                $sync.LastSubmission='failed'
+                            } # A malformed message never disables recovery notifications.
+                            finally {try {[IO.File]::Delete($file.FullName)} catch { }}
+                        }
+                        $command=''
+                        while ($commands.TryDequeue([ref]$command)) {
+                            try {
+                                if ($command -eq 'hide') {
+                                    if ($menu) {$menu.IsOpen=$false}
+                                    $icon.Visible=$false
+                                }
+                                elseif ($command -eq 'logs') {Start-Process -FilePath explorer.exe -ArgumentList ('"'+$root+'"')}
+                                elseif ($command -eq 'status') {Send-RecoveryPanelRequest $directory $profilePath}
+                                elseif ($command -eq 'menu') {
+                                    if ($menu) {$menu.IsOpen=$false}
+                                    $menu=New-RecoveryTrayMenu -Connections @(Get-RecoveryTrayRoutes $root $directory)
+                                    foreach ($entry in $menu.Items) {
+                                        if ($entry -is [Windows.Controls.MenuItem]) {
+                                            $entry.add_Click({param($sender) $commands.Enqueue([string]$sender.Tag)})
+                                        }
+                                    }
+                                    Show-RecoveryTrayMenu $menu
+                                }
+                                # The panel does the work: it confirms before anything can drop a session.
+                                elseif ($command -in @('reset','reconnect-all')) {Send-RecoveryPanelRequest $directory $profilePath $command}
+                                elseif ($command -like 'toggle:*') {Send-RecoveryPanelRequest $directory $profilePath 'toggle' $command.Substring(7)}
+                                $sync.ViewError=''
+                            } catch {$sync.ViewError=$_.Exception.Message}
+                        }
+                        $sync.Visible=$icon.Visible
+                        $sync.MenuOpen=($menu -and $menu.IsOpen)
                     }
                     # This dedicated UI thread owns the tray window and message pump.
                     [System.Windows.Forms.Application]::DoEvents()
+                    $null=$stop.Wait(100)
                 }
             } catch {$sync.Error=$_.Exception.Message;$sync.LastSubmission='failed'}
-            finally {if ($icon) {$icon.Visible=$false;$icon.Dispose()};$sync.Ready=$false}
-        }).AddArgument($ctx.Queue).AddArgument($ctx.Stop).AddArgument($ctx.Sync)
+            finally {
+                if ($icon) {$icon.Visible=$false;$icon.Dispose()}
+                if ($menu) {$menu.IsOpen=$false}
+                if ($lease) {$lease.Dispose()}
+                $sync.Ready=$false;$sync.Leader=$false;$sync.Visible=$false;$sync.MenuOpen=$false
+            }
+        }).AddArgument($ctx.Queue).AddArgument($ctx.Commands).AddArgument($ctx.Stop).AddArgument($ctx.Sync).AddArgument($ctx.Directory).AddArgument($root).AddArgument($script:RECOVERY_PROFILE).AddArgument($trayFunctions)
         $ctx.Async=$ctx.PowerShell.BeginInvoke()
         for ($i=0;$i -lt 50 -and -not $ctx.Sync.Ready -and -not $ctx.Async.IsCompleted;$i++) {Start-Sleep -Milliseconds 100}
         # Only a UI thread that reported ready is a backend; a failed or stuck one is not.
@@ -790,7 +2242,7 @@ function New-RecoveryDesktopContext {
             $ctx.LastSubmission='failed'
             throw $why
         }
-        $ctx.Backend='windows-tray';$ctx.Reason='OS taskbar notification; Windows notification settings control visibility.'
+        $ctx.Backend='windows-tray';$ctx.Reason='One shared taskbar icon per Windows session; click it for the panel, right-click for quick actions. Windows notification settings control alerts.'
     } catch {
         $ctx.Reason="Desktop initialization failed: $($_.Exception.Message)"
         Stop-RecoveryDesktopContext $ctx
@@ -802,6 +2254,7 @@ function Send-RecoveryDesktopNotification {
     param($Context,[string]$Event,[string]$Providers,[switch]$Simulation)
     $message=Get-RecoveryDesktopMessage $Event $Providers
     if (-not $message) {return $false}
+    if ($Context.Source) {$message.Source=$Context.Source}
     if ($Simulation) {$message.Title="[SIMULATION] $($message.Title)"}
     try {
         if ($Context.Backend -ne 'windows-tray' -or $Context.Closed -or $Context.Sync.Error) {return $false}
@@ -818,7 +2271,7 @@ function Get-RecoveryDesktopStatus {
         if ($Context.Sync.LastSubmission -ne 'not-tested') {$result=$Context.Sync.LastSubmission}
         if ($Context.Sync.Error) {$result='failed';$reason=$Context.Sync.Error}
     }
-    return @{backend=$Context.Backend;submission=$result;reason=$reason}
+    return @{backend=$Context.Backend;submission=$result;reason=$reason;tray_owner=[bool]$Context.Sync.Leader;tray_visible=[bool]$Context.Sync.Visible;tray_menu_open=[bool]$Context.Sync.MenuOpen;panel_error="$($Context.Sync.ViewError)"}
 }
 function Stop-RecoveryDesktopContext {
     param($Context)
@@ -956,11 +2409,26 @@ function proxy-test {
     } finally {if ($context) {Stop-RecoveryDesktopContext $context}}
 }
 
+function Test-RelaySshProcess { param([int]$ProcessId)
+    if ($script:SSH_SOCKS_MODE -ne 'relay') { return $true }
+    try { $line=(Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop).CommandLine }
+    catch { return $false }
+    if (-not $line -or $line -cmatch '(?:^|\s)-D' -or [regex]::Matches($line,'(?:^|\s)-L\s+').Count -ne 2) { return $false }
+    $forward=@(Get-RecoverySshForwards)
+    foreach ($target in @($forward[1],$forward[3])) {
+        if ($line -cnotmatch ('(?:^|\s)-L\s+"?'+[regex]::Escape($target)+'"?(?=\s|$)')) { return $false }
+    }
+    $dest=if ($script:SSH_USER) { "$($script:SSH_USER)@$($script:SSH_HOST)" } else { $script:SSH_HOST }
+    return ($line -match ('\s"?'+[regex]::Escape($dest)+'"?\s*$'))
+}
 function Get-TunnelHealth {
     $socksPids = @((Get-NetTCPConnection -LocalPort $script:SOCKS_PORT -State Listen -ErrorAction SilentlyContinue).OwningProcess | Select-Object -Unique)
     if ($socksPids.Count -eq 1) {
         $owner = Get-Process -Id $socksPids[0] -ErrorAction SilentlyContinue
         if ($owner -and $owner.ProcessName -match '^ssh') {
+            if (-not (Test-RelaySshProcess $socksPids[0])) {
+                return @{ Status='foreign'; OwnerPid=$socksPids[0]; OwnerName=$owner.ProcessName }
+            }
             $ports = @((Get-NetTCPConnection -OwningProcess $socksPids[0] -State Listen -ErrorAction SilentlyContinue).LocalPort |
                        Where-Object { $_ -ne $script:SOCKS_PORT } | Select-Object -Unique)
             if ($ports.Count -eq 1) {
@@ -978,7 +2446,7 @@ function Get-TunnelHealth {
     if (-not $httpPids) { return @{ Status = 'down' } }
     $owner = Get-Process -Id $httpPids[0] -ErrorAction SilentlyContinue
     $name  = if ($owner) { $owner.ProcessName } else { 'unknown' }
-    if ($name -match '^ssh') {
+    if ($name -match '^ssh' -and (Test-RelaySshProcess $httpPids[0])) {
         return @{ Status = 'stale'; OwnerPid = $httpPids[0]; OwnerName = $name }
     }
     return @{ Status = 'foreign'; OwnerPid = $httpPids[0]; OwnerName = $name }
@@ -1280,9 +2748,9 @@ function Set-PlainCommands {
 # The catalogue as objects: Idx Name Alias Host User SshPort ProxyPort Region Note HostKey
 # Idx is the node's 'slot' (its Chrome-tunnel port offset), or its position when
 # the catalogue has no slots.
-function Get-ProxyNodes {
-    if (-not (Test-Path $script:NODES_CACHE)) { return @() }
-    try { $cat = Get-Content $script:NODES_CACHE -Raw | ConvertFrom-Json } catch { return @() }
+function Get-ProxyCatalogueNodes { param([string]$Path=$script:NODES_CACHE)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return @() }
+    try { $cat = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json } catch { return @() }
     $out = @(); $i = 0
     foreach ($n in @($cat.nodes)) {
         $out += [pscustomobject]@{
@@ -1294,6 +2762,94 @@ function Get-ProxyNodes {
         $i++
     }
     return $out
+}
+
+# The optional registry contains references to existing SSH aliases. Its routes
+# have independent names and slots, even when several use the same SSH server.
+function New-ProxyGatewayRecord {
+    param([string[]]$Fields,[object[]]$Catalogue,[object[]]$Existing,[string]$Source)
+    if ($Fields.Count -ne 4) { throw "Invalid gateway at ${Source}: expected four tab-separated fields." }
+    $name,$alias,$http,$socks=$Fields
+    foreach ($value in @($name,$alias)) {
+        if ($value -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_.-]*\z') { throw "Invalid gateway name or SSH alias at $Source." }
+    }
+    if (-not (Test-ProxyNodePortValue $http) -or -not (Test-ProxyNodePortValue $socks) -or $http -eq $socks) {
+        throw "Invalid gateway ports at ${Source}: use two distinct ports from 1 to 65535."
+    }
+    if ($name -eq 'main' -or $name -eq $alias -or (Test-SshAlias $name) -or @($Catalogue | Where-Object { $_.Name -eq $name -or $_.Alias -eq $name }).Count) {
+        throw "Gateway name '$name' at $Source conflicts with main, a node, or an SSH alias."
+    }
+    foreach ($row in $Existing) {
+        if ($row.Name -eq $name -or ($row.Alias -eq $alias -and $row.ProxyPort -eq $http -and $row.RemoteSocksPort -eq $socks)) {
+            throw "Duplicate gateway name or route at $Source."
+        }
+    }
+    return [pscustomobject]@{Name=$name;Alias=$alias;Host=$alias;User='';SshPort=22;Idx=-1;Region='';Note='';HostKey=''
+        Gateway=$true;SocksMode='relay';ProxyPort=[int]$http;RemoteSocksPort=[int]$socks}
+}
+function Get-ProxyGatewayRecords { param([object[]]$Catalogue)
+    if (-not $script:GATEWAYS_FILE -or -not [IO.File]::Exists($script:GATEWAYS_FILE)) { return }
+    $records=@(); $number=0
+    foreach ($line in [IO.File]::ReadAllLines($script:GATEWAYS_FILE,[Text.UTF8Encoding]::new($false,$true))) {
+        $number++
+        if (-not $line.Trim() -or $line.TrimStart().StartsWith('#')) { continue }
+        $records+=New-ProxyGatewayRecord ($line -split "`t") $Catalogue $records "$($script:GATEWAYS_FILE) line $number"
+    }
+    return $records
+}
+function Get-ProxyNodes {
+    $catalogue=@(Get-ProxyCatalogueNodes)
+    $gateways=@(Get-ProxyGatewayRecords $catalogue)
+    foreach ($row in $gateways) { $row.Idx=Get-NodeLocalSlot $row.Name }
+    return ($catalogue+$gateways)
+}
+function Invoke-ProxyGatewayCommand {
+    param([string[]]$Arguments)
+    if (-not (Test-RecoveryOperation)) {
+        Invoke-RecoveryOperation -Operation 'Invoke-ProxyGatewayCommand' -Parameters $PSBoundParameters
+        return
+    }
+    $catalogue=@(Get-ProxyCatalogueNodes)
+    $rows=@(Get-ProxyGatewayRecords $catalogue)
+    $action=$Arguments[0]; $name=$Arguments[1]
+    if ($action -eq 'list' -and $Arguments.Count -eq 1) {
+        foreach ($row in $rows) { "$($row.Name)`t$($row.Alias)`t$($row.ProxyPort)`t$($row.RemoteSocksPort)" }
+        return
+    }
+    if ($action -eq 'add' -and $Arguments.Count -eq 5) {
+        $new=New-ProxyGatewayRecord $Arguments[1..4] $catalogue $rows 'gateway add'
+        if (-not (Test-SshAlias $new.Alias)) { throw "Gateway SSH alias '$($new.Alias)' must already exist in ~/.ssh/config." }
+        $new.Idx=Get-NodeLocalSlot $new.Name -Preview
+        $saved=Get-ProxySavedConfig
+        Assert-ProxyNodePorts $saved -AdditionalNode $new
+        $null=Get-NodeLocalSlot $new.Name
+        $rows+=$new
+    } elseif ($action -eq 'remove' -and $Arguments.Count -eq 2) {
+        $row=$rows | Where-Object Name -eq $name | Select-Object -First 1
+        if (-not $row) { throw "Unknown gateway '$name'. Run proxy-nodes gateway list." }
+        $saved=Get-ProxySavedConfig -SkipPortValidation
+        $main=Join-Path (Get-RecoveryRoot) main
+        $settings=@($saved)
+        if (Test-RecoveryOwner $main) { $settings+=Get-RecoveryStatus $main descriptor }
+        foreach ($cfg in $settings) {
+            if ($cfg.SSH_SOCKS_MODE -eq 'relay' -and $cfg.SSH_HOST -eq $row.Alias -and $cfg.REMOTE_PROXY_PORT -eq $row.ProxyPort -and $cfg.REMOTE_SOCKS_PORT -eq $row.RemoteSocksPort) {
+                throw "Gateway '$name' is the default route. Switch the default first."
+            }
+        }
+        if (Test-RecoveryOwner (Join-Path (Get-RecoveryRoot) "node-$name")) { throw "Gateway '$name' is active. Stop it before removal." }
+        $rows=@($rows | Where-Object Name -ne $name)
+    } else { throw 'Usage: proxy-nodes gateway add NAME SSH_ALIAS HTTP_PORT SOCKS_PORT | list | remove NAME' }
+    $lines=@('# claude-proxy gateways v1')+@(foreach ($row in $rows) { "$($row.Name)`t$($row.Alias)`t$($row.ProxyPort)`t$($row.RemoteSocksPort)" })
+    $tmp="$($script:GATEWAYS_FILE).$([guid]::NewGuid()).tmp"
+    try {
+        [IO.File]::WriteAllLines($tmp,[string[]]$lines,[Text.UTF8Encoding]::new($false))
+        if ([IO.File]::Exists($script:GATEWAYS_FILE)) { [IO.File]::Replace($tmp,$script:GATEWAYS_FILE,"$tmp.bak") }
+        else { [IO.File]::Move($tmp,$script:GATEWAYS_FILE) }
+    } finally { [IO.File]::Delete($tmp); [IO.File]::Delete("$tmp.bak") }
+    if ($action -eq 'add') {
+        Write-Host "[OK] Gateway '$($new.Name)' registered: ssh alias $($new.Alias), server ports HTTP $($new.ProxyPort) / SOCKS $($new.RemoteSocksPort)." -ForegroundColor Green
+        Write-Host "     Connect it: tunnel-start $($new.Name)      Use it: cc --node $($new.Name) (or cx --node $($new.Name))      Make it the default: proxy-nodes use $($new.Name)"
+    } else { Write-Host "[OK] Gateway '$name' removed from $($script:GATEWAYS_FILE)." -ForegroundColor Green }
 }
 
 # --- catalogue from DNS (PROXY_DOMAIN) -------------------------------------------
@@ -1428,7 +2984,7 @@ function Get-NodesCatalogue { param([string]$OutFile, [switch]$NoFallback)
         if (Get-NodesViaSsh $script:NODES_FROM $OutFile) { return $true }
         if ($NoFallback) { return $false }
         # The chosen VM is down / moved: ask the other VMs we already know.
-        foreach ($n in Get-ProxyNodes) {
+        foreach ($n in Get-ProxyCatalogueNodes) {
             if (-not $n.Alias -or $n.Alias -eq $script:NODES_FROM -or -not (Test-SshAlias $n.Alias)) { continue }
             if (Get-NodesViaSsh $n.Alias $OutFile) {
                 Write-Host "[Info] $($script:NODES_FROM) didn't answer - took the list from $($n.Alias) instead (your setting is unchanged; 'proxy-nodes -from $($n.Alias)' switches for good)" -ForegroundColor Yellow
@@ -1459,12 +3015,18 @@ function Get-NodesCatalogue { param([string]$OutFile, [switch]$NoFallback)
 # Node object for a NAME or ALIAS ($null if unknown).
 function Find-ProxyNode { param([string]$Want)
     if (-not $Want) { return $null }
-    foreach ($n in Get-ProxyNodes) { if ($n.Name -eq $Want -or $n.Alias -eq $Want) { return $n } }
+    foreach ($n in Get-ProxyNodes) { if ($n.Name -eq $Want -or (-not $n.Gateway -and $n.Alias -eq $Want)) { return $n } }
     return $null
 }
 
 # Name of the node cc/cx currently use ('' when SSH_HOST isn't in the catalogue).
 function Get-ActiveNodeName {
+    if ($script:SSH_SOCKS_MODE -eq 'relay') {
+        foreach ($row in Get-ProxyNodes) {
+            if ($row.Gateway -and $row.Alias -eq $script:SSH_HOST -and $row.ProxyPort -eq $script:REMOTE_PROXY_PORT -and $row.RemoteSocksPort -eq $script:REMOTE_SOCKS_PORT) { return $row.Name }
+        }
+        return ''
+    }
     $n = Find-ProxyNode $script:SSH_HOST
     if ($n) { return $n.Name } else { return '' }
 }
@@ -1476,7 +3038,7 @@ function Get-NodeSocksPort { param([int]$Idx) return ($script:NODE_SOCKS_BASE + 
 
 # The fixed slot of a plain ssh alias (not in the node list): the saved one, or
 # the lowest free slot from 100 up, saved. Slots below 100 belong to the node list.
-function Get-NodeLocalSlot { param([string]$Alias)
+function Get-NodeLocalSlot { param([string]$Alias,[switch]$Preview)
     $used = @{}
     foreach ($line in @(Get-Content -LiteralPath $script:LOCAL_NODES -ErrorAction SilentlyContinue)) {
         $a, $n = "$line".Trim() -split '\s+', 2
@@ -1484,10 +3046,13 @@ function Get-NodeLocalSlot { param([string]$Alias)
         if ($a -eq $Alias) { return [int]$n }
         $used[[int]$n] = $true
     }
-    foreach ($node in Get-ProxyNodes) { $used[[int]$node.Idx] = $true }
+    if (-not (Test-RecoveryOperation)) {
+        return (Invoke-RecoveryOperation -Operation 'Get-NodeLocalSlot' -Parameters $PSBoundParameters)
+    }
+    foreach ($node in Get-ProxyCatalogueNodes) { $used[[int]$node.Idx] = $true }
     $slot = 100
     while ($used.ContainsKey($slot)) { $slot++ }
-    Add-Content -LiteralPath $script:LOCAL_NODES -Value "$Alias $slot" -Encoding ascii
+    if (-not $Preview) { Add-Content -LiteralPath $script:LOCAL_NODES -Value "$Alias $slot" -Encoding ascii }
     return $slot
 }
 
@@ -1514,15 +3079,16 @@ function Get-NodeContext { param([string]$Name,[hashtable]$Settings)
     $slot=Get-NodeSlot $Name
     if (-not $slot) { return $null }
     if ($slot -eq 'main') {
-        return @{Name=$Name;Slot='main';SSH_HOST=$script:SSH_HOST;SSH_USER=$script:SSH_USER;SSH_KEY=$script:SSH_KEY;SSH_PORT=$script:SSH_PORT
-            HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT}
+        return (@{Name=$Name;Slot='main';SSH_HOST=$script:SSH_HOST;SSH_USER=$script:SSH_USER;SSH_KEY=$script:SSH_KEY;SSH_PORT=$script:SSH_PORT
+            HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT} + (Get-RecoverySocksRoute))
     }
     $identity=Join-Path (Get-RecoveryRoot) $slot
     if (-not $Settings -and -not (Test-RecoverySharedProxy) -and (Test-RecoveryOwner $identity)) {
         $record=Get-RecoveryStatus $identity descriptor
+        $route=Get-RecoverySocksRoute $record
         if ($record.HTTP_PORT -and $record.SOCKS_PORT) {
-            return @{Name=($slot -replace '^node-','');Slot=$slot;SSH_HOST=$record.SSH_HOST;SSH_USER=$record.SSH_USER;SSH_KEY=$record.SSH_KEY;SSH_PORT=$record.SSH_PORT
-                HTTP_PORT=$record.HTTP_PORT;SOCKS_PORT=$record.SOCKS_PORT;REMOTE_PROXY_PORT=$record.REMOTE_PROXY_PORT}
+            return (@{Name=($slot -replace '^node-','');Slot=$slot;SSH_HOST=$record.SSH_HOST;SSH_USER=$record.SSH_USER;SSH_KEY=$record.SSH_KEY;SSH_PORT=$record.SSH_PORT
+                HTTP_PORT=$record.HTTP_PORT;SOCKS_PORT=$record.SOCKS_PORT;REMOTE_PROXY_PORT=$record.REMOTE_PROXY_PORT} + $route)
         }
     }
     $n = Find-ProxyNode $Name
@@ -1531,6 +3097,7 @@ function Get-NodeContext { param([string]$Name,[hashtable]$Settings)
         # its VM is assumed to run tinyproxy on the same port as the default node.
         if (-not (Test-SshAlias $Name)) { return $null }
         $remote=if ($Settings) { $Settings.REMOTE_PROXY_PORT } else { $script:REMOTE_PROXY_PORT }
+        if ($(if ($Settings) { $Settings.SSH_SOCKS_MODE } else { $script:SSH_SOCKS_MODE }) -eq 'relay') { $remote=8888 }
         $n = [pscustomobject]@{ Name=$Name; Alias=$Name; Idx=(Get-NodeLocalSlot $Name); SshPort=22; ProxyPort=$remote }
     }
     $portSettings=if ($Settings) { $Settings } else { @{NODE_PORTS=$script:NODE_PORTS;NODE_HTTP_BASE=$script:NODE_HTTP_BASE;NODE_SOCKS_BASE=$script:NODE_SOCKS_BASE} }
@@ -1546,26 +3113,31 @@ function Get-NodeContext { param([string]$Name,[hashtable]$Settings)
         return $null
     }
     return @{ Name=$n.Name; Slot="node-$($n.Name)"; SSH_HOST=$n.Alias; SSH_USER=''; SSH_KEY=''; SSH_PORT=$n.SshPort
-              HTTP_PORT=$http; SOCKS_PORT=$socks; REMOTE_PROXY_PORT=$n.ProxyPort }
+              HTTP_PORT=$http; SOCKS_PORT=$socks; REMOTE_PROXY_PORT=$n.ProxyPort
+              SSH_SOCKS_MODE=$(if ($n.Gateway) {'relay'} else {'dynamic'}); REMOTE_SOCKS_PORT=[int]$n.RemoteSocksPort }
 }
 
 # Run a script block with this window's tunnel settings pointed at a node, then
 # put them back - the owner started inside writes the node's descriptor.
 function Use-NodeContext { param([hashtable]$Context, [scriptblock]$Block)
-    $keys = @('SSH_HOST','SSH_USER','SSH_KEY','SSH_PORT','HTTP_PORT','SOCKS_PORT','REMOTE_PROXY_PORT')
+    $keys = @('SSH_HOST','SSH_USER','SSH_KEY','SSH_PORT','HTTP_PORT','SOCKS_PORT','REMOTE_PROXY_PORT','SSH_SOCKS_MODE','REMOTE_SOCKS_PORT')
     $saved = @{}
-    foreach ($k in $keys) { $saved[$k] = Get-Variable -Name $k -Scope Script -ValueOnly }
+    foreach ($k in $keys) { $saved[$k] = Get-Variable -Name $k -Scope Script -ValueOnly -ErrorAction SilentlyContinue }
     try {
-        foreach ($k in $keys) { Set-Variable -Name $k -Scope Script -Value $Context[$k] }
+        Use-RecoveryDescriptor $Context $keys
         & $Block
     } finally {
-        foreach ($k in $keys) { Set-Variable -Name $k -Scope Script -Value $saved[$k] }
+        foreach ($k in $keys) {
+            if ($null -ne $saved[$k]) { Set-Variable -Name $k -Scope Script -Value $saved[$k] }
+            else { Remove-Variable -Name $k -Scope Script -ErrorAction SilentlyContinue }
+        }
     }
 }
 
 function Test-SshAlias { param([string]$Alias)
     $cfg = Join-Path $HOME '.ssh\config'
-    return ((Test-Path $cfg) -and (Select-String -Path $cfg -Pattern "^Host\s+$([regex]::Escape($Alias))(\s|$)" -Quiet))
+    $pattern='^\s*Host\s+(?:[^#\s]+\s+)*?"?'+[regex]::Escape($Alias)+'"?(?=\s|#|$)'
+    return ((Test-Path $cfg) -and (Select-String -LiteralPath $cfg -Pattern $pattern -Quiet))
 }
 
 # A field (IdentityFile, User, ...) of an ~\.ssh\config alias ('' if none) - new
@@ -1635,6 +3207,10 @@ function Add-KnownHost { param([string]$NodeHost, [int]$Port, [string]$HostKey)
 # Make sure a catalogue node has an ssh alias (creates it from the catalogue if
 # missing, reusing the active alias's key). $false when the node has no host yet.
 function Confirm-NodeAlias { param($Node)
+    if ($Node.Gateway) {
+        if (Test-SshAlias $Node.Alias) { return $true }
+        throw "Gateway SSH alias '$($Node.Alias)' is missing from ~/.ssh/config."
+    }
     if (-not (Test-NodeField alias $Node.Alias)) {
         Write-Host "[Err] Node '$($Node.Name)' has an invalid ssh alias in the node list - ask your admin." -ForegroundColor Red
         return $false
@@ -1675,7 +3251,8 @@ function Write-NodeStatusLines {
             $rec = Get-RecoveryStatus $d.FullName descriptor
             $owned += $rec.SOCKS_PORT
             $name = $d.Name.Substring(5)
-            Write-Host "[ON]  $name  $($rec.SSH_HOST)  HTTP 127.0.0.1:$($rec.HTTP_PORT)  SOCKS 127.0.0.1:$($rec.SOCKS_PORT)  sessions: $(Get-RecoverySessionCount $d.FullName)  (tunnel-stop -node $name stops it)" -ForegroundColor Green
+            $relay=if ($rec.SSH_SOCKS_MODE -eq 'relay') { "  relay HTTP $($rec.REMOTE_PROXY_PORT) / SOCKS $($rec.REMOTE_SOCKS_PORT)" }
+            Write-Host "[ON]  $name  $($rec.SSH_HOST)  HTTP 127.0.0.1:$($rec.HTTP_PORT)  SOCKS 127.0.0.1:$($rec.SOCKS_PORT)$relay  sessions: $(Get-RecoverySessionCount $d.FullName)  (tunnel-stop -node $name stops it)" -ForegroundColor Green
             $why = (Get-RecoveryStatus $d.FullName ssh).class
             if ($why) { Write-Host "[!!]    last ssh error: $(Get-RecoverySshHint $why $rec.SSH_HOST)" -ForegroundColor Yellow }
         }
@@ -1689,7 +3266,7 @@ function Write-NodeStatusLines {
 # Running per-node tunnels: objects {Name, Port, Pid}
 function Get-NodeTunnels {
     $out = @()
-    foreach ($n in Get-ProxyNodes) {
+    foreach ($n in Get-ProxyCatalogueNodes) {
         $port = Get-NodeSocksPort $n.Idx
         foreach ($p in @((Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue).OwningProcess | Select-Object -Unique)) {
             if ((Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName -match '^ssh') {
@@ -1716,6 +3293,10 @@ function proxy-nodes {
     # / --force / --from=<vm> work too. -From / -Domain are read from $args on purpose:
     # as declared [string] parameters, PowerShell would bind '--domain' positionally.
     param([switch]$refresh, [switch]$force)
+    if ("$(@($args)[0])" -eq 'gateway') {
+        Invoke-ProxyGatewayCommand -Arguments @($args | Select-Object -Skip 1)
+        return
+    }
     if ("$(@($args)[0])" -eq 'use') {   # proxy-nodes use sg [-force]: make sg the default
         $rest=@($args | Select-Object -Skip 1)
         $useForce=$Force -or [bool](@($rest) -match '^-{1,2}(f|force)$')
@@ -1751,7 +3332,11 @@ function proxy-nodes {
     }
     if ($setSrc) { $Refresh = $true }
     if ($Refresh) {
-        $tmp = Join-Path ([System.IO.Path]::GetTempPath()) 'claude-proxy.nodes.json.new'
+        if (-not (Test-RecoveryOperation)) {
+            Invoke-RecoveryOperation -Operation 'proxy-nodes' -Parameters $PSBoundParameters -ExtraArguments $args
+            return
+        }
+        $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("claude-proxy.nodes.$([guid]::NewGuid()).json")
         $prevDomain = $script:PROXY_DOMAIN; $prevFrom = $script:NODES_FROM; $prevDesc = Get-NodesSourceDesc
         # One source at a time: setting one clears the other.
         if ($setSrc -eq 'domain') { $script:PROXY_DOMAIN = $newVal; $script:NODES_FROM = '' }
@@ -1773,6 +3358,12 @@ function proxy-nodes {
             }
             return
         }
+        try { $null=Get-ProxyGatewayRecords @(Get-ProxyCatalogueNodes $tmp) }
+        catch {
+            [IO.File]::Delete($tmp)
+            $script:PROXY_DOMAIN=$prevDomain; $script:NODES_FROM=$prevFrom
+            throw
+        }
         if ($setSrc) {
             Save-ProxyConfigValues @{NODES_FROM=$script:NODES_FROM;PROXY_DOMAIN=$script:PROXY_DOMAIN} -NoApply
             Write-Host "[OK] Node list now comes from $(Get-NodesSourceDesc) (saved to $($script:PROXY_CONF))" -ForegroundColor Green
@@ -1780,7 +3371,7 @@ function proxy-nodes {
         Move-Item $tmp $script:NODES_CACHE -Force
         Write-Host "[OK] Catalogue saved: $($script:NODES_CACHE)" -ForegroundColor Green
         # Create the ssh aliases the catalogue promises (never touches existing ones).
-        foreach ($n in Get-ProxyNodes) {
+        foreach ($n in Get-ProxyCatalogueNodes) {
             if (Test-SshAlias $n.Alias) {
                 Confirm-NodeAlias $n | Out-Null   # pins the host key if given
                 # Existing aliases are never rewritten - but say so when they point elsewhere.
@@ -1797,7 +3388,7 @@ function proxy-nodes {
     $nodes = @(Get-ProxyNodes)
     $curHost = Get-SshField $script:SSH_HOST 'HostName'
     $current = "$($script:SSH_HOST)$(if ($curHost) { " -> $curHost" })"
-    if (-not (Test-Path $script:NODES_CACHE)) {
+    if (-not (Test-Path $script:NODES_CACHE) -and -not $nodes.Count) {
         Write-Host ""
         Write-Host "[Info] No node list yet - get it from one of your VMs: proxy-nodes -from $($script:SSH_HOST)" -ForegroundColor Yellow
         Write-Host "       Current server: $current"
@@ -1819,7 +3410,7 @@ function proxy-nodes {
         return
     }
     $updated = ''; $source = ''
-    try { $cat = Get-Content $script:NODES_CACHE -Raw | ConvertFrom-Json; $updated = "$($cat.updated)"; $source = "$($cat.source)" } catch {}
+    try { $cat = Get-Content $script:NODES_CACHE -Raw -ErrorAction Stop | ConvertFrom-Json; $updated = "$($cat.updated)"; $source = "$($cat.source)" } catch {}
     $from = if ($source) { $source } else { "the guide's nodes.json" }
     if ($updated) { $from += ", updated $updated" }
     Write-Host ""
@@ -1835,9 +3426,10 @@ function proxy-nodes {
     $health  = Get-TunnelHealth
     $running = @(Get-NodeTunnels)
     $foundActive = $false
+    $activeName=Get-ActiveNodeName
     foreach ($n in ($nodes | Sort-Object Region, Idx)) {
         $mark = ' '; $where = ''
-        if ($n.Alias -eq $script:SSH_HOST) {
+        if ($n.Name -eq $activeName) {
             $mark = '*'; $foundActive = $true
             $hp = if ($health.HttpPort) { $health.HttpPort } else { $script:HTTP_PORT }
             $where = if ($health.Status -eq 'ok') { "ACTIVE - cc/cx tunnel UP (127.0.0.1:$hp / :$($script:SOCKS_PORT))" } else { "ACTIVE - tunnel down ('cc' starts it)" }
@@ -1847,7 +3439,11 @@ function proxy-nodes {
         }
         if (Test-NodeProvisioned $n.Host) {
             $target = if ($n.User) { "$($n.User)@$($n.Host)" } else { $n.Host }
-            if (-not (Test-SshAlias $n.Alias)) { $where = "$(if ($where) { "$where; " })no ssh alias yet ('proxy-nodes -refresh' creates it)" }
+            if ($n.Gateway) { $target="$($n.Alias) relay $($n.ProxyPort)/$($n.RemoteSocksPort)" }
+            if (-not (Test-SshAlias $n.Alias)) {
+                $hint=if ($n.Gateway) { 'restore the existing SSH alias' } else { "'proxy-nodes -refresh' creates it" }
+                $where = "$(if ($where) { "$where; " })no ssh alias ($hint)"
+            }
         } elseif ($aliasHost = Get-SshField $n.Alias 'HostName') {
             $target = "$aliasHost (your alias)"     # no address in the list, but your ~/.ssh/config has one
         } else { $target = '<not provisioned>' }
@@ -1861,6 +3457,7 @@ function proxy-nodes {
     Write-Host "  chrome-proxy <name> -profile <p>   another Chrome profile through the same node ('chrome-proxy -list' lists them)" -ForegroundColor DarkGray
     Write-Host "  proxy-nodes -refresh               reload the list and create any missing ssh aliases" -ForegroundColor DarkGray
     Write-Host "  proxy-nodes -from <vm>             take the list (privately, over SSH) from another VM from now on" -ForegroundColor DarkGray
+    Write-Host "  proxy-nodes gateway list           your gateways ('gateway add NAME SSH_ALIAS HTTP_PORT SOCKS_PORT', 'gateway remove NAME')" -ForegroundColor DarkGray
     Write-Host ""
 }
 
@@ -1891,14 +3488,19 @@ function Set-ProxyDefaultNode {
         Write-Host "[Err] Unknown node '$Name'. 'proxy-nodes' lists them ('proxy-nodes -refresh' fetches the latest)." -ForegroundColor Red
         return $false
     }
-    if ($alias -eq $script:SSH_HOST) {
+    $mode=if ($n.Gateway) { 'relay' } else { 'dynamic' }
+    $remoteSocks=[int]$n.RemoteSocksPort
+    if (-not $pport -and $script:SSH_SOCKS_MODE -eq 'relay') { $pport=8888 }
+    $currentRoute=Get-RecoverySocksRoute
+    if ($alias -eq $script:SSH_HOST -and $mode -eq $currentRoute.SSH_SOCKS_MODE -and
+        ($mode -eq 'dynamic' -or ($pport -eq $script:REMOTE_PROXY_PORT -and $remoteSocks -eq $script:REMOTE_SOCKS_PORT))) {
         Write-Host "[OK] '$label' is already the active node ($alias)" -ForegroundColor Green
         return $true
     }
     # Sessions on the default tunnel would move to the new node without notice.
-    $n = Get-RecoverySessionCount (Join-Path (Get-RecoveryRoot) 'main')
-    if ($n -gt 0 -and -not $Force) {
-        Write-Host "[Node] $n session(s) use the default node ($($script:SSH_HOST)). They would move to $label." -ForegroundColor Yellow
+    $sessions = Get-RecoverySessionCount (Join-Path (Get-RecoveryRoot) 'main')
+    if ($sessions -gt 0 -and -not $Force) {
+        Write-Host "[Node] $sessions session(s) use the default node ($($script:SSH_HOST)). They would move to $label." -ForegroundColor Yellow
         Write-Host "       For this window only: cc --node $label   (or cx --node $label)" -ForegroundColor Yellow
         Write-Host "       Move them anyway:       proxy-nodes use $label -force" -ForegroundColor Yellow
         return $false
@@ -1912,18 +3514,20 @@ function Set-ProxyDefaultNode {
         Write-Host "[Node] Switching the cc/cx tunnel to $label ($alias)..." -ForegroundColor Cyan
         if (-not (tunnel-stop)) { return $false }
     }
-    $script:SSH_HOST = $alias
-    if ($pport) { $script:REMOTE_PROXY_PORT = $pport }
-    $values=@{SSH_HOST=$script:SSH_HOST}
-    if ($pport) { $values.REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT }
+    $values=@{SSH_HOST=$alias;SSH_SOCKS_MODE=$mode;REMOTE_SOCKS_PORT=$remoteSocks}
+    if ($n.Gateway) { $values.SSH_USER=''; $values.SSH_KEY=''; $values.SSH_PORT=22 }
+    if ($pport) { $values.REMOTE_PROXY_PORT=$pport }
     Save-ProxyConfigValues $values -NoApply
+    foreach ($key in $values.Keys) { Set-Variable -Scope Script -Name $key -Value $values[$key] }
     $script:HTTP_PORT=$stableHttp; $script:SOCKS_PORT=$stableSocks
     Write-Host "[OK] Active node: $label ($alias) - saved to $($script:PROXY_CONF)" -ForegroundColor Green
     if ($wasUp) {
         tunnel-start
         if ((Get-TunnelHealth).Status -ne 'ok') { return $false }
         $null=Use-RecoveryRecord
-        if ($script:SSH_HOST -ne $alias) { throw 'Default-node switch did not establish the requested server. Run proxy-status.' }
+        if ($script:SSH_HOST -ne $alias -or $script:SSH_SOCKS_MODE -ne $mode -or ($mode -eq 'relay' -and (Get-ActiveNodeName) -ne $label)) {
+            throw 'Default-node switch did not establish the requested route. Run proxy-status.'
+        }
         if ($envOn) { proxy-on }
     }
     Write-Host "[Info] Other open windows keep the old node until they run:  . '$($script:PROFILE_PATH)'" -ForegroundColor DarkGray
@@ -1935,6 +3539,25 @@ function Set-ProxyDefaultNode {
 # ============================================================
 
 # tunnel-start -node for a node that is not the default: its own owner and ports.
+# A gateway's local ports must be held by the ssh that forwards to this route's
+# two server ports. Another ssh there (an old -D tunnel, another route) would send
+# the traffic out from a different address, so it is refused before any probe.
+function Test-GatewayTunnelOwned { param([hashtable]$Context,[switch]$Quiet)
+    $health=$null
+    for ($i=0; $i -lt 20; $i++) {
+        $health=Use-NodeContext $Context { Get-TunnelHealth }
+        if ($health.Status -eq 'ok') { return $true }
+        if ($health.Status -eq 'foreign') { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if (-not $Quiet) {
+        $who=if ($health.OwnerPid) { " (PID $($health.OwnerPid), $($health.OwnerName))" } else { '' }
+        Write-Host "[Err] Gateway '$($Context.Name)': local port $($Context.HTTP_PORT) or $($Context.SOCKS_PORT) is held by another program$who, not by this gateway's tunnel. Nothing was sent through it." -ForegroundColor Red
+        Write-Host "       Close that program, then: proxy-restart $($Context.Name)" -ForegroundColor Yellow
+    }
+    return $false
+}
+
 function Start-NodeTunnelOwner { param([string]$node)
     if (-not (Test-RecoveryOperation)) { Invoke-RecoveryOperation -Operation 'Start-NodeTunnelOwner' -Parameters $PSBoundParameters; return }
     if (Test-RecoverySharedProxy) {
@@ -1954,6 +3577,7 @@ function Start-NodeTunnelOwner { param([string]$node)
     try { $dir = Start-RecoveryOwner claude $Node } catch { Write-Host "[Err] $($_.Exception.Message)" -ForegroundColor Red; return $false }
     for ($i=0; $i -lt 100 -and -not (Test-Port $ctx.HTTP_PORT); $i++) { Start-Sleep -Milliseconds 100 }
     if (Test-Port $ctx.HTTP_PORT) {
+        if ($ctx.SSH_SOCKS_MODE -eq 'relay' -and -not (Test-GatewayTunnelOwned $ctx)) { return $false }
         Write-Host "[OK]  $Node tunnel up: HTTP 127.0.0.1:$($ctx.HTTP_PORT)  SOCKS 127.0.0.1:$($ctx.SOCKS_PORT)  -> $($ctx.SSH_HOST)  (self-healing; this node only)" -ForegroundColor Green
         return $true
     }
@@ -1986,6 +3610,7 @@ function tunnel-start {
         Write-Host '[Recovery] Shared owner running; retaining the established ports.'
         return
     }
+    $null=Get-RecoverySocksRoute
     # Auto-heal: a HEALTHY tunnel is reused (adopting its port if it's on a
     # fallback), a STALE ssh is killed and replaced, and a FOREIGN app keeps its
     # port - the tunnel simply falls back to the next free port instead.
@@ -2061,11 +3686,7 @@ function tunnel-start {
         return
     }
     Write-Warning 'Automatic recovery is disabled.'
-    $sshArgs = @(
-        "-N",
-        "-C",
-        "-L", "$($script:HTTP_PORT):127.0.0.1:$($script:REMOTE_PROXY_PORT)",
-        "-D", "$($script:SOCKS_PORT)",
+    $sshArgs = @("-N","-C") + @(Get-RecoverySshForwards) + @(
         "-o", "ServerAliveInterval=60",
         "-o", "ServerAliveCountMax=3",
         "-o", "ExitOnForwardFailure=yes",
@@ -2097,8 +3718,9 @@ function tunnel-start {
 
     if (Test-Port -Port $script:HTTP_PORT) {
         Write-Host "[OK]  SSH tunnel up (PID: $($proc.Id)):" -ForegroundColor Green
-        Write-Host "       HTTP  127.0.0.1:$($script:HTTP_PORT) -> VM tinyproxy:$($script:REMOTE_PROXY_PORT)   (Claude)" -ForegroundColor Green
-        Write-Host "       SOCKS 127.0.0.1:$($script:SOCKS_PORT)                                   (Chrome / apps)" -ForegroundColor Green
+        $socksTarget=if ($script:SSH_SOCKS_MODE -eq 'relay') { " -> remote SOCKS:$($script:REMOTE_SOCKS_PORT)" }
+        Write-Host "       HTTP  127.0.0.1:$($script:HTTP_PORT) -> remote HTTP:$($script:REMOTE_PROXY_PORT) (Claude)" -ForegroundColor Green
+        Write-Host "       SOCKS 127.0.0.1:$($script:SOCKS_PORT)$socksTarget (Chrome / apps)" -ForegroundColor Green
     } else {
         Write-Host "[Err] SSH tunnel failed to start within 5s" -ForegroundColor Red
         Write-Host "      Accept the host key once with 'ssh $($script:SSH_HOST)', then retry." -ForegroundColor DarkGray
@@ -2189,7 +3811,11 @@ function Invoke-NodeUp { param([string]$node,[string]$provider='claude')
     if (Test-RecoverySharedProxy) {
         $dir=Join-Path (Join-Path $HOME '.claude-proxy/clients') $ctx.Slot
         $null=[IO.Directory]::CreateDirectory($dir)
-    } else { $dir = Join-Path (Get-RecoveryRoot) $ctx.Slot }
+    } else {
+        $dir = Join-Path (Get-RecoveryRoot) $ctx.Slot
+        # tunnel-start has said why; no request goes through a port another program holds.
+        if ($ctx.SSH_SOCKS_MODE -eq 'relay' -and -not (Test-GatewayTunnelOwned $ctx -Quiet)) { return $null }
+    }
     if (-not (Wait-ProxyTransport $Provider $ctx.HTTP_PORT $ctx.SOCKS_PORT $dir)) { return $null }
     if (-not (Test-KillswitchLaunch $ctx.HTTP_PORT $ctx.SOCKS_PORT $dir)) { return $null }
     $ctx.Identity = $dir
@@ -2464,7 +4090,7 @@ function tunnel-stop {
         $c = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue
         foreach ($procId in @($c.OwningProcess | Select-Object -Unique)) {
             $name = (Get-Process -Id $procId -ErrorAction SilentlyContinue).ProcessName
-            if ($name -match '^ssh') {
+            if ($name -match '^ssh' -and (Test-RelaySshProcess $procId)) {
                 $sshPids += $procId
             } elseif ($name) {
                 Write-Host "[Skip] PID $procId ($name) on port $p - another app, left alone" -ForegroundColor DarkGray
@@ -2612,8 +4238,9 @@ function proxy-status {
         'ok' {
             $note = ''
             if ($health.HttpPort -ne $script:HTTP_PORT) { $script:HTTP_PORT = $health.HttpPort; $note = ' [fallback port]' }
-            Write-Host "[ON]  HTTP tunnel   : 127.0.0.1:$($script:HTTP_PORT) -> VM tinyproxy:$($script:REMOTE_PROXY_PORT) (Claude)$note" -ForegroundColor Green
-            Write-Host "[ON]  SOCKS tunnel  : 127.0.0.1:$($script:SOCKS_PORT) (Chrome / apps)" -ForegroundColor Green
+            $socksTarget=if ($script:SSH_SOCKS_MODE -eq 'relay') { " -> remote SOCKS:$($script:REMOTE_SOCKS_PORT)" }
+            Write-Host "[ON]  HTTP tunnel   : 127.0.0.1:$($script:HTTP_PORT) -> remote HTTP:$($script:REMOTE_PROXY_PORT) (Claude)$note" -ForegroundColor Green
+            Write-Host "[ON]  SOCKS tunnel  : 127.0.0.1:$($script:SOCKS_PORT)$socksTarget (Chrome / apps)" -ForegroundColor Green
         }
         'down' {
             Write-Host "[OFF] HTTP tunnel   : not running" -ForegroundColor Red
@@ -2785,7 +4412,8 @@ function Invoke-ProxyDoctor {
         if ($code -and $code -ne "000") {
             Write-Host "[ OK ]  api.anthropic.com reachable through the proxy (HTTP $code)" -ForegroundColor Green
         } else {
-            Write-Host "[FAIL] Proxy up but can't reach api.anthropic.com (code $code). Check the VM's tinyproxy (webproxy-status)." -ForegroundColor Red
+            $hint=if ($script:SSH_SOCKS_MODE -eq 'relay') { "Check the HTTP relay on remote port $($script:REMOTE_PROXY_PORT)." } else { "Check the VM's tinyproxy (webproxy-status)." }
+            Write-Host "[FAIL] Proxy up but can't reach api.anthropic.com (code $code). $hint" -ForegroundColor Red
         }
     }
     Write-Host ""
@@ -2833,16 +4461,18 @@ function Get-ProxyNodePorts {
     return @{HTTP_PORT=[int]$http;SOCKS_PORT=[int]$socks}
 }
 function Get-ProxyNodePortRows {
-    param([hashtable]$Settings)
+    param([hashtable]$Settings,$AdditionalNode)
     $rows=@{}; $known=@{}; $aliases=@{}
     if ($null -ne $Settings.NODE_PORTS -and $Settings.NODE_PORTS -isnot [hashtable]) { throw 'NODE_PORTS must be a hashtable.' }
     if ($Settings.NODE_PORTS) {
         foreach ($name in $Settings.NODE_PORTS.Keys) { $rows[$name]=Get-ProxyNodePorts -Name $name -Index 0 -Settings $Settings }
     }
-    foreach ($node in @(Get-ProxyNodes)) {
+    $nodes=@(Get-ProxyNodes)
+    if ($AdditionalNode) { $nodes+=$AdditionalNode }
+    foreach ($node in $nodes) {
         if ($known.ContainsKey($node.Name) -and $known[$node.Name] -ne $node.Idx) { throw "Conflicting catalogue slots for $($node.Name)." }
         $known[$node.Name]=$node.Idx
-        if ($node.Alias) { $aliases[$node.Alias]=$true }
+        if ($node.Alias -and -not $node.Gateway) { $aliases[$node.Alias]=$true }
         if (-not $rows.ContainsKey($node.Name)) { $rows[$node.Name]=Get-ProxyNodePorts -Name $node.Name -Index $node.Idx -Settings $Settings }
     }
     if ($script:LOCAL_NODES -and (Test-Path -LiteralPath $script:LOCAL_NODES)) {
@@ -2859,8 +4489,8 @@ function Get-ProxyNodePortRows {
     return $rows
 }
 function Assert-ProxyNodePorts {
-    param([hashtable]$Settings)
-    $rows=Get-ProxyNodePortRows -Settings $Settings
+    param([hashtable]$Settings,$AdditionalNode)
+    $rows=Get-ProxyNodePortRows -Settings $Settings -AdditionalNode $AdditionalNode
     $used=@{}
     foreach ($key in @('HTTP_PORT','SOCKS_PORT','NODE_HTTP_BASE','NODE_SOCKS_BASE')) {
         if (-not (Test-ProxyNodePortValue $Settings[$key])) { throw "$key must be from 1 to 65535 without leading zeroes." }
@@ -2926,6 +4556,8 @@ function Get-ProxySavedConfig { param([string]$Path=$script:PROXY_CONF,[switch]$
         foreach ($k in $data.Keys) { $saved[$k]=$data[$k] }
     }
     if (-not $SkipPortValidation) {
+        $route=Get-RecoverySocksRoute $saved
+        foreach ($key in $route.Keys) { $saved[$key]=$route[$key] }
         foreach ($k in $ports.Keys) {
             if (-not (Test-ProxyConfigPort $saved[$k])) { throw "$k must be a port from 1 to 65535 without leading zeroes. Fix: proxy-config edit." }
             $saved[$k]=[int]$saved[$k]
@@ -2970,6 +4602,7 @@ function Get-ProxyNodePlanSummary { param([hashtable]$Saved)
 function Get-ProxyConfigSummary { param([hashtable]$Saved)
     "Proxy mode: $(if ($Saved.PROXY_MODE) {$Saved.PROXY_MODE} else {'managed'}) (shared clients never manage the serving account's tunnel)"
     "Saved default ports: HTTP $($Saved.HTTP_PORT) | SOCKS $($Saved.SOCKS_PORT) | remote proxy $($Saved.REMOTE_PROXY_PORT) | SSH $($Saved.SSH_PORT)"
+    if ($Saved.SSH_SOCKS_MODE -eq 'relay') { "Saved SOCKS relay: $($Saved.SSH_HOST) remote port $($Saved.REMOTE_SOCKS_PORT)" }
     "Saved node bases: HTTP $($Saved.NODE_HTTP_BASE) | SOCKS $($Saved.NODE_SOCKS_BASE) (base + node slot)"
     'Active node ports (running owners; check connection with proxy-status):'
     '  {0,-16} {1,-22} {2,-7} {3,-7} {4,-7} {5}' -f 'Node','Server','HTTP','SOCKS','Remote','SSH'
@@ -2978,10 +4611,12 @@ function Get-ProxyConfigSummary { param([hashtable]$Saved)
         $record=Get-RecoveryStatus $dir descriptor
         if (-not $record.HTTP_PORT) { continue }
         $name=(Split-Path -Leaf $dir) -replace '^node-',''
-        '  {0,-16} {1,-22} {2,-7} {3,-7} {4,-7} {5}' -f $name,$record.SSH_HOST,$record.HTTP_PORT,$record.SOCKS_PORT,$record.REMOTE_PROXY_PORT,(Get-ProxyActiveSshPort $record)
+        $remote=if ($record.SSH_SOCKS_MODE -eq 'relay') { "$($record.REMOTE_PROXY_PORT)/$($record.REMOTE_SOCKS_PORT)" } else { $record.REMOTE_PROXY_PORT }
+        '  {0,-16} {1,-22} {2,-7} {3,-7} {4,-7} {5}' -f $name,$record.SSH_HOST,$record.HTTP_PORT,$record.SOCKS_PORT,$remote,(Get-ProxyActiveSshPort $record)
         $found=$true
-        if ((Split-Path -Leaf $dir) -eq 'main' -and
-            "$($record.HTTP_PORT):$($record.SOCKS_PORT):$($record.REMOTE_PROXY_PORT)" -ne "$($Saved.HTTP_PORT):$($Saved.SOCKS_PORT):$($Saved.REMOTE_PROXY_PORT)") {
+        if ((Split-Path -Leaf $dir) -eq 'main' -and (
+            "$($record.HTTP_PORT):$($record.SOCKS_PORT):$($record.REMOTE_PROXY_PORT)" -ne "$($Saved.HTTP_PORT):$($Saved.SOCKS_PORT):$($Saved.REMOTE_PROXY_PORT)" -or
+            [int]$record.REMOTE_SOCKS_PORT -ne [int]$Saved.REMOTE_SOCKS_PORT)) {
             $different=$true
         }
     }
@@ -3151,7 +4786,12 @@ function proxy-config {
         }
         'use-active' {
             if (-not (Use-RecoveryRecord)) { throw 'No active main tunnel. Run cc first, or choose ports with proxy-config edit.' }
-            Save-ProxyConfigValues @{HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT;SSH_PORT=$script:SSH_PORT}
+            $values=@{HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT;SSH_PORT=$script:SSH_PORT} + (Get-RecoverySocksRoute)
+            # The route is saved whole: when the running or the saved default is a gateway, the server
+            # goes with it. A gateway's ports with another server (or the reverse) would be a route nobody chose.
+            $savedMode=(Get-ProxySavedConfig -SkipPortValidation).SSH_SOCKS_MODE
+            if ($script:SSH_SOCKS_MODE -eq 'relay' -or $savedMode -eq 'relay') { $values.SSH_HOST=$script:SSH_HOST; $values.SSH_USER=$script:SSH_USER; $values.SSH_KEY=$script:SSH_KEY }
+            Save-ProxyConfigValues $values
         }
         'set' {
             if (-not $Key -or -not $PSBoundParameters.ContainsKey('Value')) { throw 'usage: proxy-config set KEY VALUE' }
@@ -3951,7 +5591,7 @@ function cc-manual {
     } else {
         $null=Use-RecoveryRecord
         $ctx=@{SSH_HOST=$script:SSH_HOST;SSH_USER=$script:SSH_USER;SSH_KEY=$script:SSH_KEY;SSH_PORT=$script:SSH_PORT
-               HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT}
+               HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT} + (Get-RecoverySocksRoute)
         $label="default node ($($script:SSH_HOST))"; $chromeName=Get-ActiveNodeName
     }
     $http=$ctx.HTTP_PORT; $socks=$ctx.SOCKS_PORT; $url="http://127.0.0.1:$http"
@@ -3976,8 +5616,9 @@ function cc-manual {
     $blocks=@()
     if (Test-RecoverySharedProxy) { $blocks += [pscustomobject]@{Name='tunnel';Title='Tunnel: shared mode - the account serving this proxy runs it. Nothing to start here.';Command=''} }
     else {
-        $blocks += [pscustomobject]@{Name='tunnel';Title="1) Tunnel - run it in its own window and keep it open (Ctrl+C stops it). -L $http = HTTP proxy for Claude/Codex, -D $socks = SOCKS5 for Chrome."
-            Command="ssh -N -C -L $($http):127.0.0.1:$($ctx.REMOTE_PROXY_PORT) -D $socks -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=15 -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new$keyArgs $dest"}
+        $forwards=(Get-RecoverySshForwards $ctx) -join ' '
+        $blocks += [pscustomobject]@{Name='tunnel';Title="1) Tunnel - run it in its own window and keep it open (Ctrl+C stops it). HTTP $http for Claude/Codex, SOCKS5 $socks for Chrome."
+            Command="ssh -N -C $forwards -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=15 -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new$keyArgs $dest"}
     }
     $blocks += [pscustomobject]@{Name='check';Title='2) Check - prints a number such as 404 or 200 (000 means the tunnel is not up).';Command="curl.exe -sS -o NUL -w '%{http_code}' -x $url https://api.anthropic.com"}
     $blocks += [pscustomobject]@{Name='claude';Title='3) Claude - in another window. Add --dangerously-skip-permissions to skip the prompts, as cc does.';Command=$claudeCmd}
@@ -4007,10 +5648,30 @@ function cc-manual {
 }
 
 # Internal entry is deliberately after definitions and before interactive initialization.
+if ($PanelAction) {
+    $ErrorActionPreference='Stop'
+    Invoke-RecoveryPanelAction -Action $PanelAction -Slot $PanelSlot -OwnerId $PanelOwnerId -OwnerStarted $PanelOwnerStarted
+    return
+}
+if ($RecoveryPanel) {
+    $ErrorActionPreference='Stop'
+    Show-RecoveryPanel
+    return
+}
 if ($RecoveryWorker) {
     if (-not $RecoveryDescriptor) { throw 'Missing recovery descriptor' }
     Invoke-RecoveryWorker $RecoveryDescriptor
     return
+}
+
+# Existing installs also get the launcher the first time the updated profile loads.
+if ($env:OS -eq 'Windows_NT' -and $PSCommandPath -eq $script:PROFILE_PATH) {
+    try {
+        $programs=[Environment]::GetFolderPath('Programs')
+        if ($programs -and -not (Test-Path -LiteralPath (Join-Path $programs 'Claude Proxy.lnk'))) {
+            $null=New-RecoveryPanelShortcut
+        }
+    } catch { }
 }
 
 # Kill switch: make sure Claude's settings point at the tunnel (also protects IDE

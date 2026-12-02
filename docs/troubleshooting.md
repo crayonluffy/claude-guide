@@ -32,6 +32,28 @@ Use the desktop alerts:
 
 If you do not see the alert, examine the notification settings of your operating system. "Focus" and "Do Not Disturb" can hide alerts. A headless SSH or WSL session can have no desktop service. Refer to [desktop alerts](kill-switch.md#desktop-alerts-while-the-cli-owns-the-terminal). To see all alerts without a real outage, type `proxy-test prolonged --fast --desktop`. Each alert shows `[SIMULATION]`.
 
+**Several Windows recovery icons appear, or clicking an icon does nothing.**
+Update with `proxy-update`. Recovery workers share one tray icon per Windows
+session. The icon shows the overall state: a tick when everything is connected,
+an arc while a connection reconnects, an exclamation mark for a problem, and a
+ring when nothing is connected. Click it, or open **Claude Proxy** from the
+Windows Start menu, to see each connection. Each connection has its own card
+with a status badge, the Claude and Codex states, and the buttons **Connect** or
+**Disconnect**, and **Reconnect**. **Disconnect** and **Reconnect** ask first and
+tell you how many open sessions use the connection. The **...** button on a card
+has **Copy proxy address** and **View log**. When a connection has a problem, its
+card says why and what to do. The panel closes when you click elsewhere. Use the
+pin button to keep it open as a normal window. You can resize and move it. It
+remembers its size, position and pin. A wider window also shows the ports. The
+right-click menu lists the connections and has **Reconnect
+all**, **Open logs**, **Reset window size** and **Hide tray icon**. A new alert
+can show the icon again. The menu and panel follow your Windows light/dark app
+theme.
+Each node still has its own background recovery worker. Updating the script does
+not replace workers that are already running: restart those connections to load
+the change. To stop a connection, use `tunnel-stop -node NAME`; `cc-stop` stops all
+connections and asks for confirmation if CLI sessions are active.
+
 **SSH works, but the HTTP proxy on the VM does not work.**
 The recovery owner shows a proxy failure. It does not restart SSH again and again. On the VM, type `webproxy-status`. Ask your admin to examine tinyproxy: its `Allow` rules, its `ConnectPort` rules, and the internet connection of the VM. An API error (401, 403, 429 or 5xx) after a good connection does not show an SSH problem.
 
@@ -151,6 +173,22 @@ How the kill switch uses Claude's `settings.json`: [Kill switch, recovery and al
 | `proxy-nodes` shows `jp`, `sg`, `us` as `<not provisioned>` | This was the old example list of this guide (profile 2.2.1 or older). Type `proxy-update` and `proxy-nodes --refresh`. The list of this guide is now empty. Your nodes come from `proxy-nodes --domain <your company domain>`. |
 | `ssh alias 'jpvpn' points to X, the catalogue says Y` | Your alias is older than the domain setup. Change `HostName` in `~/.ssh/config`. Or delete that `Host` block and type `proxy-nodes --refresh`. |
 | `Several nodes share slot(s) …` | Two nodes have the same `slot`. Tell your admin. Until the admin corrects it, do not open Chrome through these two nodes at the same time. |
+
+### Gateway nodes
+
+Refer to [Gateway nodes](proxy-nodes.md#gateway-nodes-a-paid-proxy-behind-your-own-server).
+
+| Message or symptom | Fix |
+|---|---|
+| `Unknown node 'iproyal-us'`, but you registered it | Type `proxy-nodes gateway list`. If it reports a line of `~/.claude-proxy.gateways`, correct that line or delete it and register the gateway again. No gateway is available while the file has an incorrect line. |
+| The gateway name `conflicts` with `main`, a node or an SSH alias | Select a name of its own, for example `iproyal-us`. The alias of the server (`usvpn`) is the second value, not the name. |
+| The SSH alias of a gateway is missing from `~/.ssh/config` | A gateway uses an alias that you already have. Put the `Host` entry back. The profile does not make it. |
+| The tunnel of a gateway does not start: `ssh` reports that a port forward was refused | Your account on the server does not permit forwarding to the gateway ports. Ask the administrator to permit `127.0.0.1:13128` and `127.0.0.1:13129` (the two ports that you registered). |
+| A gateway is up, but requests fail | The paid proxy refused the request or does not answer. Type `proxy-restart iproyal-us`. If it stays the same, ask the administrator of the server. The requests do not go out a different way. |
+| A port of a gateway `is held by another program`, or is `foreign` | A different program (also a different `ssh`) listens on the local port of the gateway. The profile does not use it and does not stop it. Close that program, then type `proxy-restart iproyal-us`. |
+| `SSH_SOCKS_MODE must be dynamic ... or relay`, or `A gateway route needs ...` | The saved default route is not complete. Select it again: `proxy-nodes use <name>`. No tunnel starts before that. |
+| Clash (or a different program) cannot connect through the gateway after you start the computer | The tunnel does not start at login. Type `tunnel-start iproyal-us`, or connect it in the tray on Windows. Use the local SOCKS port from `proxy-status`, without a user name or a password. |
+| Port `11080` on the server | That is the older raw relay. It needs the login of the paid proxy and is not a gateway. |
 
 ## Chrome (`chrome-proxy`)
 

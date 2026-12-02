@@ -4,7 +4,10 @@ _node_ports_plan() {  # [extra canonical name] [catalogue/local slot]
     {
         printf 'B|%s|%s|%s|%s\n' "$CLAUDE_HTTP_PORT" "$CLAUDE_SOCKS_PORT" "$CLAUDE_NODE_HTTP_BASE" "$CLAUDE_NODE_SOCKS_BASE"
         printf '%s\n' "${CLAUDE_NODE_PORTS:-}" | while IFS= read -r row; do printf 'R|%s\n' "$row"; done
-        _nodes_tsv 2>/dev/null | while IFS='|' read -r idx name alias rest; do
+        _nodes_tsv 2>/dev/null | while IFS='|' read -r idx name alias host user sport pport region note hostkey mode rest; do
+            # A gateway's alias is the server's, not a name of this node: a plain
+            # 'cc --node <alias>' on the same server keeps its own slot and ports.
+            [ "$mode" != relay ] || alias=''
             [ -z "$name" ] || printf 'K|%s|%s|%s\n' "$name" "$idx" "$alias"
         done
         if [ -n "${CLAUDE_PROXY_LOCAL_NODES:-}" ] && [ -f "$CLAUDE_PROXY_LOCAL_NODES" ]; then

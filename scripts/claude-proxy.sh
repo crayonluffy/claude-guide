@@ -37,7 +37,7 @@ esac
 # in can read it, and you choose (and can change) which VM serves it.
 # ============================================================
 
-CLAUDE_PROXY_VERSION="2.13.10"
+CLAUDE_PROXY_VERSION="2.14.0"
 # Where proxy-update fetches from (override in the conf file to use a mirror/fork).
 CLAUDE_PROXY_REPO_RAW="${CLAUDE_PROXY_REPO_RAW:-https://raw.githubusercontent.com/crayonluffy/claude-guide/main/scripts}"
 
@@ -64,6 +64,11 @@ CLAUDE_SSH_PORT=22
 CLAUDE_HTTP_PORT=8080            # local HTTP port -> forwarded to the VM's HTTP proxy (Claude/Codex)
 CLAUDE_REMOTE_PROXY_PORT=8888    # tinyproxy port on the VM (webproxy-manager)
 CLAUDE_SOCKS_PORT=1080           # local SOCKS5 port (Chrome / other apps)
+# How the SOCKS side is made. dynamic: 'ssh -D' (traffic leaves from the VM).
+# relay: a second -L to a SOCKS listener on the server (a gateway node, see
+# 'proxy-nodes gateway'); REMOTE_SOCKS_PORT is that listener's port.
+CLAUDE_SSH_SOCKS_MODE=dynamic
+CLAUDE_REMOTE_SOCKS_PORT=0
 
 # Node catalogue (jp / sg / us ...): downloaded by 'proxy-nodes --refresh' from
 # $CLAUDE_PROXY_REPO_RAW/nodes.json. 'chrome-proxy <node>' opens a SEPARATE
@@ -73,6 +78,10 @@ CLAUDE_PROXY_NODES="${CLAUDE_PROXY_NODES:-$HOME/.claude-proxy.nodes.json}"
 # A plain ssh alias that is not in the node list can be a node too ('cc --node
 # devbox'). It gets a fixed slot from 100 up, saved here as "alias slot" lines.
 CLAUDE_PROXY_LOCAL_NODES="${CLAUDE_PROXY_LOCAL_NODES:-$HOME/.claude-proxy.local-nodes}"
+# 2.14: gateway nodes, registered per user with 'proxy-nodes gateway add'. One
+# line per route: NAME, existing ssh alias, the server's HTTP port and its SOCKS
+# port, separated by tabs. No address and no login is ever stored here.
+CLAUDE_PROXY_GATEWAYS="${CLAUDE_PROXY_GATEWAYS:-$HOME/.claude-proxy.gateways}"
 CLAUDE_NODE_SOCKS_BASE=1180
 # 2.10: every node can have its own tunnel at the same time ('cc --node sg' in
 # one terminal, the default node in another). Node i (its catalogue slot) uses
@@ -162,18 +171,21 @@ fi
 _CLAUDE_SAVED_HTTP_PORT=$CLAUDE_HTTP_PORT
 _CLAUDE_SAVED_SOCKS_PORT=$CLAUDE_SOCKS_PORT
 _CLAUDE_SAVED_REMOTE_PROXY_PORT=$CLAUDE_REMOTE_PROXY_PORT
+_CLAUDE_SAVED_SSH_SOCKS_MODE=$CLAUDE_SSH_SOCKS_MODE
+_CLAUDE_SAVED_REMOTE_SOCKS_PORT=$CLAUDE_REMOTE_SOCKS_PORT
 _CLAUDE_SAVED_SSH_PORT=$CLAUDE_SSH_PORT
 _CLAUDE_SAVED_NODE_HTTP_BASE=$CLAUDE_NODE_HTTP_BASE
 _CLAUDE_SAVED_NODE_SOCKS_BASE=$CLAUDE_NODE_SOCKS_BASE
 export CLAUDE_SSH_HOST CLAUDE_SSH_USER CLAUDE_SSH_KEY CLAUDE_SSH_PORT \
        CLAUDE_HTTP_PORT CLAUDE_REMOTE_PROXY_PORT CLAUDE_SOCKS_PORT \
+       CLAUDE_SSH_SOCKS_MODE CLAUDE_REMOTE_SOCKS_PORT \
        CLAUDE_SYNC_SETTINGS CLAUDE_SETTINGS CLAUDE_NO_PROXY CLAUDE_PROXY_CONF \
        CLAUDE_PROXY_NODES CLAUDE_NODE_SOCKS_BASE CLAUDE_CHROME_BIN CLAUDE_PROXY_DOMAIN CLAUDE_NODES_FROM \
        CLAUDE_TUNNEL_WATCHDOG CLAUDE_WATCHDOG_INTERVAL CLAUDE_WATCHDOG_FAILS
 CLAUDE_TUNNEL_PIDFILE="${CLAUDE_TUNNEL_LOG%.log}.watchdog.pid"
 
 # The keys a conf file may carry (used by proxy-config / migration).
-_CLAUDE_CONF_KEYS="CLAUDE_SSH_HOST CLAUDE_SSH_USER CLAUDE_SSH_KEY CLAUDE_SSH_PORT CLAUDE_HTTP_PORT CLAUDE_REMOTE_PROXY_PORT CLAUDE_SOCKS_PORT CLAUDE_NODE_SOCKS_BASE CLAUDE_NODE_HTTP_BASE CLAUDE_NODE_PORTS CLAUDE_CHROME_BIN CLAUDE_CHROME_TZ CLAUDE_CHROME_BYPASS CLAUDE_TELEMETRY CLAUDE_NODES_FROM CLAUDE_PROXY_DOMAIN CLAUDE_SYNC_SETTINGS CLAUDE_SYNC_WINDOWS_SETTINGS CLAUDE_KILLSWITCH CLAUDE_PLAIN_COMMANDS CLAUDE_PROXY_MODE CLAUDE_PROXY_BANNER CLAUDE_TUNNEL_WATCHDOG CLAUDE_WATCHDOG_INTERVAL CLAUDE_WATCHDOG_IDLE_INTERVAL CLAUDE_WATCHDOG_FAILS CLAUDE_WATCHDOG_NOTICE_AFTER CLAUDE_WATCHDOG_PROBE_TIMEOUT CLAUDE_WATCHDOG_PROGRESS_INTERVAL CLAUDE_WATCHDOG_MAX_BACKOFF CLAUDE_WATCHDOG_STARTUP_GRACE CLAUDE_TUNNEL_LOG CLAUDE_DESKTOP_NOTIFICATIONS CLAUDE_TERMINAL_NOTIFICATIONS"
+_CLAUDE_CONF_KEYS="CLAUDE_SSH_HOST CLAUDE_SSH_USER CLAUDE_SSH_KEY CLAUDE_SSH_PORT CLAUDE_HTTP_PORT CLAUDE_REMOTE_PROXY_PORT CLAUDE_SSH_SOCKS_MODE CLAUDE_REMOTE_SOCKS_PORT CLAUDE_SOCKS_PORT CLAUDE_NODE_SOCKS_BASE CLAUDE_NODE_HTTP_BASE CLAUDE_NODE_PORTS CLAUDE_CHROME_BIN CLAUDE_CHROME_TZ CLAUDE_CHROME_BYPASS CLAUDE_TELEMETRY CLAUDE_NODES_FROM CLAUDE_PROXY_DOMAIN CLAUDE_SYNC_SETTINGS CLAUDE_SYNC_WINDOWS_SETTINGS CLAUDE_KILLSWITCH CLAUDE_PLAIN_COMMANDS CLAUDE_PROXY_MODE CLAUDE_PROXY_BANNER CLAUDE_TUNNEL_WATCHDOG CLAUDE_WATCHDOG_INTERVAL CLAUDE_WATCHDOG_IDLE_INTERVAL CLAUDE_WATCHDOG_FAILS CLAUDE_WATCHDOG_NOTICE_AFTER CLAUDE_WATCHDOG_PROBE_TIMEOUT CLAUDE_WATCHDOG_PROGRESS_INTERVAL CLAUDE_WATCHDOG_MAX_BACKOFF CLAUDE_WATCHDOG_STARTUP_GRACE CLAUDE_TUNNEL_LOG CLAUDE_DESKTOP_NOTIFICATIONS CLAUDE_TERMINAL_NOTIFICATIONS"
 
 # ============================================================
 # Helpers
@@ -287,7 +299,10 @@ _count() {
 _ssh_listeners() {
     local p
     for p in $(_listeners "$1"); do
-        _is_ssh_name "$(_proc_name "$p")" && echo "$p"
+        _is_ssh_name "$(_proc_name "$p")" || continue
+        # On a gateway route only the ssh with the route's own forwards is the tunnel.
+        [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" != relay ] || _relay_pid_ours "$p" || continue
+        echo "$p"
     done
 }
 
@@ -321,6 +336,8 @@ _tunnel_health() {
         pid=$socks_pids
         name=$(_proc_name "$pid")
         if _is_ssh_name "$name"; then
+            # A gateway route never adopts an ssh with other forwards (it may be a -D tunnel).
+            if ! { [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" != relay ] || _relay_pid_ours "$pid"; }; then echo "foreign $pid $name"; return; fi
             other=$(_pid_listen_ports "$pid" | grep -vx "$CLAUDE_SOCKS_PORT")
             if [ "$(_count "$other")" -eq 1 ]; then
                 echo "ok $pid $name $other"
@@ -341,7 +358,7 @@ _tunnel_health() {
     fi
     pid=$(printf '%s\n' "$http_pids" | head -1)
     name=$(_proc_name "$pid")
-    if _is_ssh_name "$name"; then
+    if _is_ssh_name "$name" && { [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" != relay ] || _relay_pid_ours "$pid"; }; then
         echo "stale $pid $name"
     else
         echo "foreign $pid ${name:-unknown}"
@@ -381,11 +398,20 @@ _ssh_dest_args() {
 
 # The full ssh command line of the main tunnel (without -f). Result in _CP_SSH_ARGS.
 # ServerAlive 15s x 3: a dead link makes ssh exit within ~45s (was 3 minutes).
+# A gateway route (relay) forwards both local ports to listeners on the server
+# and has no -D. A route that fails _socks_route_check gives no command at all.
 _tunnel_ssh_args() {
+    _CP_SSH_ARGS=()
+    _socks_route_check || return 1
     _ssh_dest_args
-    _CP_SSH_ARGS=(-N -C
-        -L "${CLAUDE_HTTP_PORT}:127.0.0.1:${CLAUDE_REMOTE_PROXY_PORT}"
-        -D "${CLAUDE_SOCKS_PORT}"
+    _CP_SSH_ARGS=(-N -C)
+    if [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" = relay ]; then
+        _CP_SSH_ARGS+=(-L "127.0.0.1:${CLAUDE_HTTP_PORT}:127.0.0.1:${CLAUDE_REMOTE_PROXY_PORT}"
+                       -L "127.0.0.1:${CLAUDE_SOCKS_PORT}:127.0.0.1:${CLAUDE_REMOTE_SOCKS_PORT}")
+    else
+        _CP_SSH_ARGS+=(-L "${CLAUDE_HTTP_PORT}:127.0.0.1:${CLAUDE_REMOTE_PROXY_PORT}" -D "${CLAUDE_SOCKS_PORT}")
+    fi
+    _CP_SSH_ARGS+=(
         -o ServerAliveInterval=15
         -o ServerAliveCountMax=3
         -o ConnectTimeout=15
@@ -802,10 +828,108 @@ _recovery_identity() {
 }
 # The live owner publishes the tunnel it runs as key=value lines. Read back as
 # literal text (never eval'd), so a value cannot execute anything.
+# 2.14 adds mode/rsocks (the SOCKS side, see _socks_route_check).
 _recovery_record_write() {
-    _recovery_write "$1/tunnel.rec" "$(printf 'host=%s\nuser=%s\nport=%s\nkey=%s\nhttp=%s\nsocks=%s\nremote=%s' \
+    _recovery_write "$1/tunnel.rec" "$(printf 'host=%s\nuser=%s\nport=%s\nkey=%s\nhttp=%s\nsocks=%s\nremote=%s\nmode=%s\nrsocks=%s' \
         "$CLAUDE_SSH_HOST" "$CLAUDE_SSH_USER" "$CLAUDE_SSH_PORT" "$CLAUDE_SSH_KEY" \
-        "$CLAUDE_HTTP_PORT" "$CLAUDE_SOCKS_PORT" "$CLAUDE_REMOTE_PROXY_PORT")" rec
+        "$CLAUDE_HTTP_PORT" "$CLAUDE_SOCKS_PORT" "$CLAUDE_REMOTE_PROXY_PORT" \
+        "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" "${CLAUDE_REMOTE_SOCKS_PORT:-0}")" rec
+}
+# Is this ssh command line (from ps) the tunnel of the current settings? Used
+# where no owner record tells: both forwards must be there. For a gateway route
+# the server must match too and a -D anywhere disqualifies it, so an ordinary
+# tunnel that happens to sit on the same ports is never taken for the route.
+_ssh_cmd_is_tunnel() {  # <command line>
+    local cmd=" $1 "
+    if [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" != relay ]; then
+        case "$cmd" in *" -L $CLAUDE_HTTP_PORT:127.0.0.1:"*" -D $CLAUDE_SOCKS_PORT "*) return 0;; esac
+        return 1
+    fi
+    _socks_route_check 2>/dev/null || return 1
+    case "$cmd" in *" -D "*|*" -D"[0-9]*) return 1;; esac
+    case "$cmd" in
+        *" -L 127.0.0.1:$CLAUDE_HTTP_PORT:127.0.0.1:$CLAUDE_REMOTE_PROXY_PORT -L 127.0.0.1:$CLAUDE_SOCKS_PORT:127.0.0.1:$CLAUDE_REMOTE_SOCKS_PORT "*" $CLAUDE_SSH_HOST ") return 0;;
+    esac
+    return 1
+}
+# On a gateway route: is this PID the route's ssh, by its command line?
+_relay_pid_ours() {  # <pid>
+    # -ww: without it ps cuts the line at COLUMNS, and the route's own ssh would look foreign.
+    _ssh_cmd_is_tunnel "$(ps -ww -p "$1" -o command= 2>/dev/null)"
+}
+# Does the registry name this gateway in a line's first field, valid or not? Such
+# a name is never used as a plain ssh alias: with a damaged registry (or an alias
+# of the same name added later) it would become an ssh -D tunnel on the
+# gateway's own local ports, and leave from the server's address unnoticed.
+_gateway_name_reserved() {  # <name>
+    local file="${CLAUDE_PROXY_GATEWAYS:-}"
+    [ -n "$1" ] && [ -n "$file" ] && [ -f "$file" ] || return 1
+    awk -v want="$1" 'BEGIN { want = tolower(want) }
+        { sub(/\r$/, ""); if ($1 != "" && $1 !~ /^#/ && tolower($1) == want) found = 1 }
+        END { exit !found }' "$file"
+}
+# For a gateway node: are its two local ports held by its own ssh? The owner's
+# published ssh, or one with exactly this route's forwards. Anything else on the
+# ports would carry the traffic somewhere else, so nothing is sent through it.
+_gateway_ports_owned() (  # <node> <owner dir>
+    _node_ctx "$1" >/dev/null 2>&1 || exit 1
+    [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" = relay ] || exit 0
+    own='' stamp=''
+    if IFS='|' read -r own stamp < "$2/ssh.pid" 2>/dev/null; then
+        [ -n "$stamp" ] && [ "$(_recovery_process_identity "$own" 2>/dev/null)" = "$stamp" ] || own=''
+    fi
+    for port in "$CLAUDE_HTTP_PORT" "$CLAUDE_SOCKS_PORT"; do
+        for pid in $(_listeners "$port"); do
+            [ "$pid" = "$own" ] && continue
+            _relay_pid_ours "$pid" && continue
+            echo "[Err] Gateway '$1': $(_proc_name "$pid" || :) (PID $pid) is on local port $port, and it is not this gateway's tunnel. Nothing was sent through it." >&2
+            echo "      Close that program, then: proxy-restart $1" >&2
+            exit 1
+        done
+        if [ -z "$(_listeners "$port")" ] && _port_bound "$port"; then
+            echo "[Err] Gateway '$1': another user's program is on local port $port, and it is not this gateway's tunnel. Nothing was sent through it." >&2
+            exit 1
+        fi
+    done
+    exit 0
+)
+# A server that does not permit the forward says so only when a connection is
+# opened: then ssh writes 'administratively prohibited' and stays up.
+_gateway_forward_blocked() (  # <node> <owner dir>
+    grep -q 'administratively prohibited' "$2/ssh.err" 2>/dev/null || exit 1
+    _node_ctx "$1" >/dev/null 2>&1 || :
+    echo "[Err] Gateway '$1': the server refuses the port forward for your login (ssh: administratively prohibited)." >&2
+    echo "      Ask the server's administrator to permit the two gateway ports for your account: PermitOpen 127.0.0.1:$CLAUDE_REMOTE_PROXY_PORT 127.0.0.1:${CLAUDE_REMOTE_SOCKS_PORT:-0}" >&2
+    exit 0
+)
+# The SOCKS side of a tunnel is 'dynamic' (ssh -D, remote SOCKS port 0) or
+# 'relay' (a second -L to the server's SOCKS listener: a gateway route). Every
+# other combination is refused, with the reason on stderr: a damaged setting
+# or record must never turn a gateway route into a -D tunnel, which would leave
+# from the server's own address.
+_socks_route_check() {  # [mode] [remote socks port] [ssh host] [remote http port]; default: the current settings
+    local mode="${1-${CLAUDE_SSH_SOCKS_MODE:-dynamic}}" rsocks="${2-${CLAUDE_REMOTE_SOCKS_PORT:-0}}"
+    local host="${3-${CLAUDE_SSH_HOST:-}}" remote="${4-${CLAUDE_REMOTE_PROXY_PORT:-}}" p
+    if [ "$mode" = dynamic ] && [ "$rsocks" = 0 ]; then return 0; fi
+    if [ "$mode" != relay ]; then
+        echo '[Err] SSH_SOCKS_MODE must be dynamic (with REMOTE_SOCKS_PORT 0) or relay. No tunnel was started. Fix: proxy-config edit, or choose the route again with proxy-nodes use <name>.' >&2
+        return 1
+    fi
+    case "$host" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*)
+        echo '[Err] A gateway route needs an ssh alias from ~/.ssh/config as its server. No tunnel was started.' >&2
+        return 1;;
+    esac
+    for p in "$remote" "$rsocks"; do
+        case "$p" in ''|*[!0-9]*|0*) p=''; esac
+        if [ -z "$p" ] || [ "${#p}" -gt 5 ] || [ "$p" -gt 65535 ]; then
+            echo '[Err] A gateway route needs the server HTTP and SOCKS ports, each from 1 to 65535. No tunnel was started.' >&2
+            return 1
+        fi
+    done
+    if [ "$remote" = "$rsocks" ]; then
+        echo '[Err] A gateway route needs two different server ports for HTTP and SOCKS. No tunnel was started.' >&2
+        return 1
+    fi
 }
 _recovery_record_get() { sed -n "s/^$2=//p" "$1/tunnel.rec" 2>/dev/null | head -1; }
 # A terminal whose settings are stale (old conf, fallback port, another node)
@@ -829,8 +953,19 @@ _recovery_adopt() {
     v=$(_recovery_record_get "$dir" http);   [ -z "$v" ] || CLAUDE_HTTP_PORT=$v
     v=$(_recovery_record_get "$dir" socks);  [ -z "$v" ] || CLAUDE_SOCKS_PORT=$v
     v=$(_recovery_record_get "$dir" remote); [ -z "$v" ] || CLAUDE_REMOTE_PROXY_PORT=$v
+    # The route is the record's, never this shell's own: a record from before 2.14
+    # has no route lines and is an ssh -D tunnel. A damaged route is kept as
+    # 'invalid', which _tunnel_ssh_args refuses, so it cannot restart as -D.
+    CLAUDE_SSH_SOCKS_MODE=$(_recovery_record_get "$dir" mode)
+    CLAUDE_REMOTE_SOCKS_PORT=$(_recovery_record_get "$dir" rsocks)
+    if [ -z "$CLAUDE_SSH_SOCKS_MODE$CLAUDE_REMOTE_SOCKS_PORT" ]; then
+        CLAUDE_SSH_SOCKS_MODE=dynamic CLAUDE_REMOTE_SOCKS_PORT=0
+    elif ! _socks_route_check 2>/dev/null; then
+        CLAUDE_SSH_SOCKS_MODE=invalid CLAUDE_REMOTE_SOCKS_PORT=0
+    fi
     export CLAUDE_SSH_HOST CLAUDE_SSH_USER CLAUDE_SSH_PORT CLAUDE_SSH_KEY \
-           CLAUDE_HTTP_PORT CLAUDE_SOCKS_PORT CLAUDE_REMOTE_PROXY_PORT
+           CLAUDE_HTTP_PORT CLAUDE_SOCKS_PORT CLAUDE_REMOTE_PROXY_PORT \
+           CLAUDE_SSH_SOCKS_MODE CLAUDE_REMOTE_SOCKS_PORT
 }
 # Why an ssh exited, from its own stderr: auth|hostkey|forward|network|unknown.
 # Auth and hostkey failures will not heal by retrying, so the owner waits longer
@@ -888,7 +1023,7 @@ _recovery_migrate() {
         if [ "$port" = "$CLAUDE_HTTP_PORT" ]; then key=HTTP_PORT; else key=SOCKS_PORT; fi
         for pid in $(_listeners "$port"); do
             name=$(_proc_name "$pid")
-            _is_ssh_name "$name" && continue
+            _is_ssh_name "$name" && { [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" != relay ] || _relay_pid_ours "$pid"; } && continue
             echo "[Err] ${name:-another program} (PID $pid) is on port $port, which the tunnel uses. Close it, or move the tunnel: proxy-config set $key <free port>" >&2
             return 1
         done
@@ -919,7 +1054,7 @@ _recovery_migrate_node() {
         if [ "$port" = "$CLAUDE_HTTP_PORT" ]; then fix="NODE_HTTP_BASE $((port + 100))"; else fix="NODE_SOCKS_BASE $((port + 100))"; fi
         for pid in $(_listeners "$port"); do
             name=$(_proc_name "$pid")
-            case "$name" in ssh|*/ssh) found=1; continue;; esac
+            case "$name" in ssh|*/ssh) if { [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" != relay ] || _relay_pid_ours "$pid"; }; then found=1; continue; fi;; esac
             echo "[Err] ${name:-another program} (PID $pid) is on port $port, which this node's tunnel uses. Close it, or move the node ports: proxy-config set $fix" >&2
             return 1
         done
@@ -1008,10 +1143,11 @@ _recovery_worker() {
     # helper that exits at once - the owner looked dead and every new tab replaced it.
     me=$(exec sh -c 'echo $PPID')
     _recovery_claim "$dir" "$me" || return 0
+    # A damaged route (see _socks_route_check) gets no ssh and no owner: the reason is in the log.
+    if ! _tunnel_ssh_args; then _recovery_release "$dir" "$me"; return 1; fi
     _recovery_record_write "$dir"
     trap '' HUP
     trap '_recovery_stop_ssh "$spid" "$stamp"; rm -f "$dir/ssh.status" "$dir/takeover" "$dir/ssh.pid"; _recovery_release "$dir" "$me"; exit 0' TERM INT
-    _tunnel_ssh_args
     desktop_backend=$(_recovery_desktop_backend)
     [ "$desktop_backend" != off ] || desktop_result=off
     while [ ! -e "$dir/stopped" ]; do
@@ -1415,7 +1551,10 @@ _node_ports_plan() {  # [extra canonical name] [catalogue/local slot]
     {
         printf 'B|%s|%s|%s|%s\n' "$CLAUDE_HTTP_PORT" "$CLAUDE_SOCKS_PORT" "$CLAUDE_NODE_HTTP_BASE" "$CLAUDE_NODE_SOCKS_BASE"
         printf '%s\n' "${CLAUDE_NODE_PORTS:-}" | while IFS= read -r row; do printf 'R|%s\n' "$row"; done
-        _nodes_tsv 2>/dev/null | while IFS='|' read -r idx name alias rest; do
+        _nodes_tsv 2>/dev/null | while IFS='|' read -r idx name alias host user sport pport region note hostkey mode rest; do
+            # A gateway's alias is the server's, not a name of this node: a plain
+            # 'cc --node <alias>' on the same server keeps its own slot and ports.
+            [ "$mode" != relay ] || alias=''
             [ -z "$name" ] || printf 'K|%s|%s|%s\n' "$name" "$idx" "$alias"
         done
         if [ -n "${CLAUDE_PROXY_LOCAL_NODES:-}" ] && [ -f "$CLAUDE_PROXY_LOCAL_NODES" ]; then
@@ -1711,12 +1850,28 @@ _killswitch_ensure_pin() {
 # Nodes: catalogue (nodes.json) + ~/.ssh/config aliases + per-node Chrome tunnels
 # ============================================================
 
+# Every node as one line, '|'-separated:
+#   idx|name|alias|host|user|ssh_port|proxy_port|region|note|hostkey|mode|remote_socks_port
+# The catalogue's nodes first (mode empty: ssh -D), then the registered gateways
+# (mode 'relay'; their slot is a local one from 100 up, their host is the alias).
+# A damaged registry adds no gateway at all: 'proxy-nodes gateway list' says why.
+_nodes_tsv() {
+    local name alias http socks slot
+    _nodes_catalogue_tsv
+    while IFS='|' read -r name alias http socks; do
+        [ -n "$name" ] || continue
+        slot=$(_node_local_slot "$name") || continue
+        printf '%s|%s|%s|%s||22|%s|gateway|||relay|%s\n' "$slot" "$name" "$alias" "$alias" "$http" "$socks"
+    done <<< "$(_gateways_tsv 2>/dev/null)"
+    return 0
+}
+
 # The catalogue as one line per node, '|'-separated:
 #   idx|name|alias|host|user|ssh_port|proxy_port|region|note|hostkey
 # idx is the node's 'slot' (its Chrome-tunnel port offset), or its position when
 # the catalogue has no slots. jq when available; otherwise a small awk parser
 # that relies on the file keeping ONE node object per line (which nodes.json promises).
-_nodes_tsv() {
+_nodes_catalogue_tsv() {
     [ -f "$CLAUDE_PROXY_NODES" ] || return 1
     if command -v jq >/dev/null 2>&1; then
         jq -r '.nodes // [] | to_entries[] | [
@@ -1849,7 +2004,7 @@ _nodes_fetch() {  # <file> [no-fallback]
                 echo "[Info] $CLAUDE_NODES_FROM didn't answer - took the list from $alias instead (your setting is unchanged; 'proxy-nodes --from $alias' switches for good)"
                 return 0
             fi
-        done <<< "$(_nodes_tsv)"
+        done <<< "$(_nodes_catalogue_tsv)"
         return 1
     fi
     if [ -n "$CLAUDE_PROXY_DOMAIN" ]; then
@@ -1867,25 +2022,206 @@ _nodes_fetch() {  # <file> [no-fallback]
     fi
 }
 
-# The catalogue line for a node NAME or ALIAS ("" if unknown).
+# The line (see _nodes_tsv) for a node NAME or ALIAS ("" if unknown). A gateway
+# is found by its name only: its alias belongs to the server, and several
+# gateways share it.
 _node_lookup() {
     local want="$1" line idx name alias rest
     [ -n "$want" ] || return 1
     while IFS='|' read -r idx name alias rest; do
         [ -n "$idx" ] || continue
-        if [ "$name" = "$want" ] || [ "$alias" = "$want" ]; then
+        if [ "$name" = "$want" ] || { [ "$alias" = "$want" ] && ! _node_line_is_gateway "$idx|$name|$alias|$rest"; }; then
             echo "$idx|$name|$alias|$rest"
             return 0
         fi
     done <<< "$(_nodes_tsv)"
     return 1
 }
+_node_line_is_gateway() {  # <node line>
+    [ "$(printf '%s\n' "$1" | cut -d'|' -f11)" = relay ]
+}
 
-# Name of the node cc/cx currently use ("" when CLAUDE_SSH_HOST isn't in the catalogue).
+# Name of the node cc/cx currently use ("" when it is not in the node list). With
+# a gateway as the default route, the name is the gateway's: alias and both
+# server ports must match.
 _node_active_name() {
-    local line
+    local line idx name alias host user sport pport region note hostkey mode rsocks
+    if [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" != dynamic ]; then
+        while IFS='|' read -r idx name alias host user sport pport region note hostkey mode rsocks; do
+            if [ "$mode" = relay ] && [ "$alias" = "$CLAUDE_SSH_HOST" ] && [ "$pport" = "$CLAUDE_REMOTE_PROXY_PORT" ] && \
+               [ "$rsocks" = "${CLAUDE_REMOTE_SOCKS_PORT:-0}" ]; then echo "$name"; return 0; fi
+        done <<< "$(_nodes_tsv)"
+        return 1
+    fi
     line=$(_node_lookup "$CLAUDE_SSH_HOST") || return 1
     echo "$line" | cut -d'|' -f2
+}
+
+# --- gateway registry (2.14) ---------------------------------------------------
+# A gateway is a route behind an ssh alias the user already has: the server
+# listens on a loopback HTTP port and a loopback SOCKS port and adds the
+# provider's login itself. The registry holds NAME, alias and the two ports.
+
+# One registry record is valid when the name and the alias are plain ASCII names,
+# the two server ports are different ports, and the name means nothing else:
+# not 'main', not its own alias, not an ssh alias, not a node of the list and
+# not another gateway. A node's owner directory and its local ports are found by
+# name, so one name must never stand for two routes (compared without case: a
+# Mac's file system does not tell 'US' from 'us').
+_gateway_record_check() {  # <name> <alias> <http> <socks> <where> [records so far, name|alias|http|socks per line] [node names and aliases, lower case]
+    local name="$1" alias="$2" http="$3" socks="$4" where="$5" low lowalias nodes n a h s cname calias
+    case "$name" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*)
+        echo "[Err] Invalid gateway name at $where: use letters, digits, '.', '_' and '-', starting with a letter or digit." >&2
+        return 1;;
+    esac
+    case "$alias" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*)
+        echo "[Err] Invalid ssh alias at $where: give the name of a Host entry in ~/.ssh/config (letters, digits, '.', '_' and '-')." >&2
+        return 1;;
+    esac
+    if ! _conf_port_valid "$http" || ! _conf_port_valid "$socks" || [ "$http" = "$socks" ]; then
+        echo "[Err] Invalid gateway ports at $where: give the server's HTTP port and its SOCKS port, two different ports from 1 to 65535." >&2
+        return 1
+    fi
+    low=$(printf '%s' "$name" | tr 'A-Z' 'a-z'); lowalias=$(printf '%s' "$alias" | tr 'A-Z' 'a-z')
+    if [ "$low" = main ] || [ "$low" = "$lowalias" ] || _ssh_config_has_alias "$name"; then
+        echo "[Err] Gateway name '$name' at $where conflicts with 'main' or an ssh alias. A gateway needs a name that nothing else has." >&2
+        return 1
+    fi
+    if [ $# -ge 7 ]; then nodes=$7; else nodes=$(_nodes_catalogue_tsv 2>/dev/null | cut -d'|' -f2,3 | tr 'A-Z' 'a-z'); fi
+    while IFS='|' read -r cname calias; do
+        if [ -n "$cname" ] && { [ "$cname" = "$low" ] || [ "$calias" = "$low" ]; }; then
+            echo "[Err] Gateway name '$name' at $where conflicts with the node '$cname' of the node list. A gateway needs a name that nothing else has." >&2
+            return 1
+        fi
+    done <<< "$nodes"
+    while IFS='|' read -r n a h s; do
+        [ -n "$n" ] || continue
+        if [ "$n" = "$low" ]; then
+            echo "[Err] Gateway '$name' is already registered ($where). Remove it first: proxy-nodes gateway remove <name>" >&2
+            return 1
+        fi
+        if [ "$a" = "$lowalias" ] && [ "$h" = "$http" ] && [ "$s" = "$socks" ]; then
+            echo "[Err] This route ($alias, ports $http and $socks) is already registered as '$n' ($where)." >&2
+            return 1
+        fi
+    done <<< "$(printf '%s' "${6:-}" | tr 'A-Z' 'a-z')"
+    return 0
+}
+
+# The registry as 'name|alias|http|socks' lines. Empty lines and '#' comments are
+# skipped. One damaged line fails the whole registry: nothing is printed and the
+# reason, with the line number, goes to stderr. The fields are data: they are
+# compared and printed, never evaluated.
+_gateways_tsv() {
+    local file="${CLAUDE_PROXY_GATEWAYS:-}" line text n=0 rows='' name alias http socks extra tab cr nodes
+    [ -n "$file" ] && [ -f "$file" ] || return 0
+    tab=$(printf '\t'); cr=$(printf '\r')
+    nodes=$(_nodes_catalogue_tsv 2>/dev/null | cut -d'|' -f2,3 | tr 'A-Z' 'a-z')
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n+1))
+        line=${line%"$cr"}
+        text=${line#"${line%%[! $tab]*}"}
+        case "$text" in ''|'#'*) continue;; esac
+        IFS="$tab" read -r name alias http socks extra <<< "$line"
+        if [ -z "$socks" ] || [ -n "$extra" ]; then
+            echo "[Err] $file line $n: expected NAME, SSH_ALIAS, HTTP_PORT and SOCKS_PORT separated by tabs. Fix that line, or delete it and register the gateway again (proxy-nodes gateway add)." >&2
+            return 1
+        fi
+        _gateway_record_check "$name" "$alias" "$http" "$socks" "$file line $n" "$rows" "$nodes" || return 1
+        rows="${rows}${name}|${alias}|${http}|${socks}
+"
+    done < "$file"
+    printf '%s' "$rows"
+}
+
+# Why a gateway cannot be removed now ("" and failure when it can): its own
+# tunnel runs, or it is the default route (saved, or run by the main owner).
+_gateway_in_use() {  # <name> <alias> <http> <socks>
+    local root saved dir
+    root=$(_recovery_root)
+    if _recovery_owner_pid "$root/node-$1" >/dev/null 2>&1; then
+        echo "its tunnel is running. Stop it first: tunnel-stop $1"
+        return 0
+    fi
+    saved=$(
+        CLAUDE_SSH_HOST='' CLAUDE_REMOTE_PROXY_PORT='' CLAUDE_SSH_SOCKS_MODE=dynamic CLAUDE_REMOTE_SOCKS_PORT=0
+        if [ -f "$CLAUDE_PROXY_CONF" ] && bash -n "$CLAUDE_PROXY_CONF" 2>/dev/null; then . "$CLAUDE_PROXY_CONF" >/dev/null 2>&1; fi
+        printf '%s|%s|%s|%s' "$CLAUDE_SSH_SOCKS_MODE" "$CLAUDE_SSH_HOST" "$CLAUDE_REMOTE_PROXY_PORT" "$CLAUDE_REMOTE_SOCKS_PORT"
+    )
+    dir="$root/main"
+    if [ "$saved" = "relay|$2|$3|$4" ] || {
+           _recovery_owner_pid "$dir" >/dev/null 2>&1 &&
+           [ "$(_recovery_record_get "$dir" mode)|$(_recovery_record_get "$dir" host)|$(_recovery_record_get "$dir" remote)|$(_recovery_record_get "$dir" rsocks)" = "relay|$2|$3|$4" ]; }; then
+        echo "it is the default route. Switch the default first: proxy-nodes use <another node>"
+        return 0
+    fi
+    return 1
+}
+
+# proxy-nodes gateway add NAME SSH_ALIAS HTTP_PORT SOCKS_PORT | list | remove NAME
+# Registration reads and writes local files only: no ssh connection is made, no
+# ssh alias is created and the node list is not touched.
+_proxy_gateway() {
+    if ! _proxy_operation_owned; then _proxy_operation_run _proxy_gateway "$@"; return; fi
+    local usage='usage: proxy-nodes gateway add NAME SSH_ALIAS HTTP_PORT SOCKS_PORT | list | remove NAME'
+    local rows kept='' name alias http socks slot why tmp ports found=0 tab
+    tab=$(printf '\t')
+    rows=$(_gateways_tsv) || return 1
+    case "${1:-}:$#" in
+        list:1)
+            if [ -z "$rows" ]; then
+                echo "[Info] No gateway is registered. Add one: proxy-nodes gateway add NAME SSH_ALIAS HTTP_PORT SOCKS_PORT" >&2
+                return 0
+            fi
+            printf '%s\n' "$rows" | tr '|' '\t'
+            return 0 ;;
+        add:5)
+            name=$2 alias=$3 http=$4 socks=$5
+            _gateway_record_check "$name" "$alias" "$http" "$socks" 'gateway add' "$rows" || return 1
+            if ! _ssh_config_has_alias "$alias"; then
+                echo "[Err] The ssh alias '$alias' is not in ~/.ssh/config. A gateway uses an alias you already have; nothing was saved." >&2
+                return 1
+            fi
+            # Its local ports must be free in the saved plan before anything is written.
+            slot=$(_node_local_slot "$name" preview) || return 1
+            if ! _node_ports_plan "$name" "$slot" >/dev/null; then
+                echo "[Err] Gateway '$name' would get local ports that another node already has (see above). Nothing was saved. Free that pair, or give this gateway its own in CLAUDE_NODE_PORTS: proxy-config edit" >&2
+                return 1
+            fi
+            slot=$(_node_local_slot "$name") || return 1
+            rows="${rows:+$rows
+}$name|$alias|$http|$socks" ;;
+        remove:2)
+            while IFS='|' read -r name alias http socks; do
+                [ -n "$name" ] || continue
+                if [ "$name" != "$2" ]; then kept="${kept:+$kept
+}$name|$alias|$http|$socks"; continue; fi
+                found=1
+                if why=$(_gateway_in_use "$name" "$alias" "$http" "$socks"); then
+                    echo "[Err] Gateway '$name' was not removed: $why" >&2
+                    return 1
+                fi
+            done <<< "$rows"
+            if [ "$found" -eq 0 ]; then
+                echo "[Err] Unknown gateway '$2'. List them: proxy-nodes gateway list" >&2
+                return 1
+            fi
+            rows=$kept ;;
+        *) echo "$usage" >&2; return 1 ;;
+    esac
+    tmp=$(mktemp "$CLAUDE_PROXY_GATEWAYS.XXXXXX") || return 1
+    if { echo '# claude-proxy gateways v1'; [ -z "$rows" ] || printf '%s\n' "$rows" | tr '|' '\t'; } > "$tmp" && chmod 600 "$tmp"; then
+        mv -f "$tmp" "$CLAUDE_PROXY_GATEWAYS" || { rm -f "$tmp"; return 1; }
+    else
+        rm -f "$tmp"; return 1
+    fi
+    if [ "$1" = add ]; then
+        ports=$(_node_ports_saved "$2" "$slot") || ports=''
+        echo "[OK] Gateway '$2' registered: ssh alias $3, server ports HTTP $4 / SOCKS $5${ports:+, local ports HTTP ${ports% *} / SOCKS ${ports#* }}."
+        echo "     Connect it: tunnel-start $2      Use it: cc --node $2 (or cx --node $2)      Make it the default: proxy-nodes use $2"
+    else
+        echo "[OK] Gateway '$2' removed from $CLAUDE_PROXY_GATEWAYS."
+    fi
 }
 
 # A node's host is "provisioned" once the admin replaced the <placeholder>.
@@ -1899,7 +2235,7 @@ _node_socks_port() {  # <idx>
 
 # The fixed slot of a plain ssh alias (not in the node list): the saved one, or
 # the lowest free slot from 100 up, saved. Slots below 100 belong to the node list.
-_node_local_slot() {  # <alias>
+_node_local_slot() {  # <alias or gateway name> [preview: say the slot it would get, save nothing]
     local a n used='' slot=100 i=0 lock="$CLAUDE_PROXY_LOCAL_NODES.lock"
     while read -r a n; do
         case "$n" in ''|*[!0-9]*) continue;; esac
@@ -1912,9 +2248,9 @@ _node_local_slot() {  # <alias>
         [ "$a" = "$1" ] && { rmdir "$lock" 2>/dev/null; echo "$n"; return 0; }
         used="$used $n "
     done 2>/dev/null < "$CLAUDE_PROXY_LOCAL_NODES"
-    used="$used $(_nodes_tsv 2>/dev/null | cut -d'|' -f1 | tr '\n' ' ') "
+    used="$used $(_nodes_catalogue_tsv 2>/dev/null | cut -d'|' -f1 | tr '\n' ' ') "
     while case "$used" in *" $slot "*) true;; *) false;; esac; do slot=$((slot+1)); done
-    printf '%s %s\n' "$1" "$slot" >> "$CLAUDE_PROXY_LOCAL_NODES"
+    [ -n "${2:-}" ] || printf '%s %s\n' "$1" "$slot" >> "$CLAUDE_PROXY_LOCAL_NODES"
     rmdir "$lock" 2>/dev/null
     echo "$slot"
 }
@@ -1925,6 +2261,12 @@ _node_slot() {  # <node name or alias>
     local line idx name alias host
     if ! line=$(_node_lookup "$1"); then
         # Not in the node list, but a plain ssh alias: a node of its own.
+        # A damaged gateway registry hides every gateway: its reason comes first.
+        _gateways_tsv >/dev/null || :
+        if _gateway_name_reserved "$1"; then
+            echo "[Err] '$1' is a gateway in $CLAUDE_PROXY_GATEWAYS, which cannot be used now (see above, or 'proxy-nodes gateway list'). It is not started as a plain ssh alias: that would not go through the gateway." >&2
+            return 1
+        fi
         if _ssh_config_has_alias "$1"; then echo "node-$1"; return 0; fi
         echo "[Err] Unknown node '$1'. It is not in the node list ('proxy-nodes') and not an alias in ~/.ssh/config." >&2
         return 1
@@ -1941,20 +2283,26 @@ _node_slot() {  # <node name or alias>
 # user, key and port) and its fixed ports. Call it in a subshell - the worker
 # that runs there then supervises that node. The default node changes nothing.
 _node_ctx() {  # <node name or alias>
-    local line idx name alias host user sport pport http socks slot dir
+    local line idx name alias host user sport pport region note hostkey mode='' rsocks='' http socks slot dir
     slot=$(_node_slot "$1") || return 1
     [ "$slot" != main ] || return 0
     # Saved base changes apply to the next owner, never to a still-running one.
     dir=$(_recovery_identity "$slot") || return 1
     if _recovery_adopt "$dir"; then return 0; fi
     if line=$(_node_lookup "$1"); then
-        IFS='|' read -r idx name alias host user sport pport _ <<< "$line"
+        IFS='|' read -r idx name alias host user sport pport region note hostkey mode rsocks <<< "$line"
+        if [ "$mode" = relay ] && ! _ssh_config_has_alias "$alias"; then
+            echo "[Err] Gateway '$name' uses the ssh alias '$alias', which is missing from ~/.ssh/config. Restore that alias (a gateway never creates one)." >&2
+            return 1
+        fi
     else
         # A plain ssh alias: its local slot; the alias carries user, key and port,
-        # and its VM is assumed to run tinyproxy on the same port as the default node.
+        # and its VM is assumed to run tinyproxy on the same port as the default node
+        # (8888 when the default route is a gateway, whose port is not tinyproxy's).
         _node_slot "$1" >/dev/null || return 1
         idx=$(_node_local_slot "$1") || return 1
         name=$1 alias=$1 sport='' pport=$CLAUDE_REMOTE_PROXY_PORT
+        [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" = dynamic ] || pport=8888
     fi
     read -r http socks <<< "$(_node_ports_saved "$name" "$idx")"
     [ -n "$http" ] && [ -n "$socks" ] || return 1
@@ -1969,11 +2317,18 @@ _node_ctx() {  # <node name or alias>
     fi
     CLAUDE_SSH_HOST=$alias CLAUDE_SSH_USER='' CLAUDE_SSH_KEY='' CLAUDE_SSH_PORT=${sport:-22}
     CLAUDE_HTTP_PORT=$http CLAUDE_SOCKS_PORT=$socks CLAUDE_REMOTE_PROXY_PORT=${pport:-8888}
-    export CLAUDE_SSH_HOST CLAUDE_SSH_USER CLAUDE_SSH_KEY CLAUDE_SSH_PORT CLAUDE_HTTP_PORT CLAUDE_SOCKS_PORT CLAUDE_REMOTE_PROXY_PORT
+    CLAUDE_SSH_SOCKS_MODE=dynamic CLAUDE_REMOTE_SOCKS_PORT=0
+    if [ "$mode" = relay ]; then CLAUDE_SSH_SOCKS_MODE=relay CLAUDE_REMOTE_SOCKS_PORT=$rsocks; fi
+    _socks_route_check || return 1
+    export CLAUDE_SSH_HOST CLAUDE_SSH_USER CLAUDE_SSH_KEY CLAUDE_SSH_PORT CLAUDE_HTTP_PORT CLAUDE_SOCKS_PORT CLAUDE_REMOTE_PROXY_PORT \
+           CLAUDE_SSH_SOCKS_MODE CLAUDE_REMOTE_SOCKS_PORT
 }
 
-_ssh_config_has_alias() {  # <alias>
-    grep -qiE "^Host[[:space:]]+$1([[:space:]]|$)" "$HOME/.ssh/config" 2>/dev/null
+_ssh_config_has_alias() {  # <alias>: any of the names on a Host line
+    local re
+    [ -n "$1" ] || return 1
+    re=$(printf '%s' "$1" | sed 's/[][\\.*^$+?(){}|]/\\&/g')
+    grep -qiE "^[[:space:]]*Host[[:space:]]+([^#[:space:]]+[[:space:]]+)*$re([[:space:]]|#|\$)" "$HOME/.ssh/config" 2>/dev/null
 }
 
 # A field (IdentityFile, User, ...) of an ~/.ssh/config alias ("" if none) - new
@@ -2044,9 +2399,15 @@ _known_hosts_add() {  # <host> <port> <hostkey>
 
 # Make sure a catalogue node has an ssh alias (creates it from the catalogue if
 # missing, reusing the active alias's key). Fails when the node has no host yet.
-_node_ensure_alias() {  # <catalogue line>
-    local idx name alias host user sport pport region note hostkey key
-    IFS='|' read -r idx name alias host user sport pport region note hostkey <<< "$1"
+_node_ensure_alias() {  # <node line>
+    local idx name alias host user sport pport region note hostkey key mode rsocks
+    IFS='|' read -r idx name alias host user sport pport region note hostkey mode rsocks <<< "$1"
+    if [ "$mode" = relay ]; then
+        # A gateway reuses an alias the user already has: nothing is written to ~/.ssh.
+        if _ssh_config_has_alias "$alias"; then return 0; fi
+        echo "[Err] Gateway '$name' uses the ssh alias '$alias', which is missing from ~/.ssh/config. Restore that alias (a gateway never creates one)." >&2
+        return 1
+    fi
     if ! _node_field_ok alias "$alias"; then
         echo "[Err] Node '$name' has an invalid ssh alias in the node list - ask your admin." >&2
         return 1
@@ -2085,7 +2446,7 @@ _node_ensure_alias() {  # <catalogue line>
 # proxy-status: one line per node tunnel (2.10 owners), then any unsupervised
 # Chrome tunnel a profile before 2.10 left behind.
 _node_status_lines() {
-    local d slot host http socks why n nname nport npid header=0 owned=''
+    local d slot host http socks why n nname nport npid header=0 owned='' route
     for slot in $(ls "$(_recovery_root)" 2>/dev/null); do
         case "$slot" in node-*) ;; *) continue;; esac
         d="$(_recovery_root)/$slot"
@@ -2093,7 +2454,9 @@ _node_status_lines() {
         [ "$header" -eq 1 ] || { echo "=== Node tunnels (cc --node / chrome-proxy <node>) ==="; header=1; }
         host=$(_recovery_record_get "$d" host); http=$(_recovery_record_get "$d" http); socks=$(_recovery_record_get "$d" socks)
         n=$(_recovery_sessions "$d"); owned="$owned $socks"
-        echo "[ON]  ${slot#node-}  $host  HTTP 127.0.0.1:$http  SOCKS 127.0.0.1:$socks  sessions: $n  (tunnel-stop ${slot#node-} stops it)"
+        route=''
+        [ "$(_recovery_record_get "$d" mode)" != relay ] || route="  gateway (server ports $(_recovery_record_get "$d" remote)/$(_recovery_record_get "$d" rsocks))"
+        echo "[ON]  ${slot#node-}  $host  HTTP 127.0.0.1:$http  SOCKS 127.0.0.1:$socks$route  sessions: $n  (tunnel-stop ${slot#node-} stops it)"
         why=$(cut -d'|' -f1 "$d/ssh.status" 2>/dev/null)
         [ -z "$why" ] || echo "[!!]    last ssh error: $(_recovery_ssh_hint "$why" "$host")"
     done
@@ -2111,7 +2474,7 @@ _node_tunnels_running() {
         [ -n "$idx" ] || continue
         port=$(_node_socks_port "$idx")
         for pid in $(_ssh_listeners "$port"); do echo "$name|$port|$pid"; done
-    done <<< "$(_nodes_tsv)"
+    done <<< "$(_nodes_catalogue_tsv)"
 }
 
 _node_tunnels_stop() {
@@ -2124,10 +2487,11 @@ _node_tunnels_stop() {
 }
 
 # --- commands ----------------------------------------------------------------
-proxy-nodes() {  # [--refresh ...] | use [--force] [node]
+proxy-nodes() {  # [--refresh ...] | use [--force] [node] | gateway add|list|remove ...
     if [ "${1:-}" = use ]; then shift; _proxy_node_use "$@"; return; fi
+    if [ "${1:-}" = gateway ]; then shift; _proxy_gateway "$@"; return; fi
     # (zsh prints a variable when 'local' re-declares it - declare everything once)
-    local refresh=0 tmp updated source line idx name alias host user sport pport region note hostkey
+    local refresh=0 tmp updated source line idx name alias host user sport pport region note hostkey mode rsocks active
     local tstate hpid hname hport running mark target where found_active=0 cur dups
     local set_src="" new_val="" force=0 prev_domain prev_from prev_desc ok current
     local usage="usage: proxy-nodes [--refresh] [--from <vm alias>] [--domain <domain>] [--force]   ('' as the value = back to the guide's list)"
@@ -2186,6 +2550,13 @@ proxy-nodes() {  # [--refresh ...] | use [--force] [node]
             fi
             return 1
         fi
+        # A node of the new list must not take the name of a registered gateway.
+        if ! ( CLAUDE_PROXY_NODES=$tmp; _gateways_tsv >/dev/null ); then
+            rm -f "$tmp"
+            CLAUDE_PROXY_DOMAIN="$prev_domain"; CLAUDE_NODES_FROM="$prev_from"
+            echo "[Err] The new node list was not saved: it clashes with your gateway registry (above). Remove or rename that gateway ('proxy-nodes gateway remove <name>'), then refresh again." >&2
+            return 1
+        fi
         if [ -n "$set_src" ]; then
             _conf_set CLAUDE_NODES_FROM "$CLAUDE_NODES_FROM"; _conf_set CLAUDE_PROXY_DOMAIN "$CLAUDE_PROXY_DOMAIN"; _conf_reload
             echo "[OK] Node list now comes from $(_nodes_source_desc) (saved to $CLAUDE_PROXY_CONF)"
@@ -2208,12 +2579,13 @@ proxy-nodes() {  # [--refresh ...] | use [--force] [node]
             else
                 echo "[Info] Node '$name' is listed but has no host yet - skipped"
             fi
-        done <<< "$(_nodes_tsv)"
+        done <<< "$(_nodes_catalogue_tsv)"
     fi
 
     cur=$(_ssh_config_field "$CLAUDE_SSH_HOST" HostName)
     current="$CLAUDE_SSH_HOST${cur:+ -> $cur}"
-    if [ ! -f "$CLAUDE_PROXY_NODES" ]; then
+    _gateways_tsv >/dev/null || echo "[Warn] No gateway is available until that line is fixed." >&2
+    if [ ! -f "$CLAUDE_PROXY_NODES" ] && [ -z "$(_nodes_tsv)" ]; then
         echo ""
         echo "[Info] No node list yet - get it from one of your VMs: proxy-nodes --from $CLAUDE_SSH_HOST"
         echo "       Current server: $current"
@@ -2235,8 +2607,8 @@ proxy-nodes() {  # [--refresh ...] | use [--force] [node]
         return 0
     fi
 
-    updated=$(sed -n 's/.*"updated"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CLAUDE_PROXY_NODES" | head -1)
-    source=$(sed -n 's/.*"source"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CLAUDE_PROXY_NODES" | head -1)
+    updated=$(sed -n 's/.*"updated"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CLAUDE_PROXY_NODES" 2>/dev/null | head -1)
+    source=$(sed -n 's/.*"source"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CLAUDE_PROXY_NODES" 2>/dev/null | head -1)
     where="the guide's nodes.json"
     [ -n "$source" ] && where="$source"
     [ -n "$updated" ] && where="$where, updated $updated"
@@ -2247,15 +2619,17 @@ proxy-nodes() {  # [--refresh ...] | use [--force] [node]
     elif [ -n "$CLAUDE_PROXY_DOMAIN" ] && [ "$source" != "dns:$CLAUDE_PROXY_DOMAIN" ]; then
         echo "[Info] PROXY_DOMAIN is '$CLAUDE_PROXY_DOMAIN' but this list came from elsewhere - 'proxy-nodes --refresh' reloads it"
     fi
-    dups=$(_nodes_tsv | cut -d'|' -f1 | sort | uniq -d | tr '\n' ' ')
+    dups=$(_nodes_catalogue_tsv | cut -d'|' -f1 | sort | uniq -d | tr '\n' ' ')
     [ -n "$dups" ] && echo "[Warn] Several nodes share slot(s) $dups- their Chrome tunnels would collide. Tell your admin."
     echo ""
     read -r tstate hpid hname hport <<< "$(_tunnel_health)"
     running=$(_node_tunnels_running)
-    while IFS='|' read -r idx name alias host user sport pport region note hostkey; do
+    active=$(_node_active_name)
+    while IFS='|' read -r idx name alias host user sport pport region note hostkey mode rsocks; do
         [ -n "$idx" ] || continue
         mark=" "; where=""
-        if [ "$alias" = "$CLAUDE_SSH_HOST" ]; then
+        # By name: a gateway shares its alias with the server's ordinary node.
+        if [ "$name" = "$active" ]; then
             mark="*"; found_active=1
             case "$tstate" in
                 ok) where="ACTIVE - cc/cx tunnel UP (127.0.0.1:${hport:-$CLAUDE_HTTP_PORT} / :$CLAUDE_SOCKS_PORT)" ;;
@@ -2265,7 +2639,10 @@ proxy-nodes() {  # [--refresh ...] | use [--force] [node]
         if printf '%s\n' "$running" | grep -q "^$name|"; then
             where="${where:+$where; }Chrome tunnel UP (:$(_node_socks_port "$idx"))"
         fi
-        if _node_provisioned "$host"; then
+        if [ "$mode" = relay ]; then
+            target="$alias, server ports $pport/$rsocks"
+            _ssh_config_has_alias "$alias" || where="${where:+$where; }the ssh alias '$alias' is missing from ~/.ssh/config (restore it)"
+        elif _node_provisioned "$host"; then
             target="${user:+$user@}$host"
             _ssh_config_has_alias "$alias" || where="${where:+$where; }no ssh alias yet ('proxy-nodes --refresh' creates it)"
         else
@@ -2284,6 +2661,7 @@ proxy-nodes() {  # [--refresh ...] | use [--force] [node]
     echo "  chrome-proxy <name> --profile <p>  another Chrome profile through the same node ('chrome-proxy --list' lists them)"
     echo "  proxy-nodes --refresh              reload the list and create any missing ssh aliases"
     echo "  proxy-nodes --from <vm>            take the list (privately, over SSH) from another VM from now on"
+    echo "  proxy-nodes gateway list           your gateways ('gateway add NAME SSH_ALIAS HTTP_PORT SOCKS_PORT', 'gateway remove NAME')"
     echo ""
 }
 
@@ -2293,7 +2671,7 @@ _proxy_node_use() {  # [--force] [node]
         echo '[Shared] The default server is controlled by the proxy owner. Use cc/cx --node <name> for a configured node endpoint.'
         [ $# -eq 0 ]; return
     fi
-    local force=0 want='' line idx name alias host user sport pport rest n dir
+    local force=0 want='' line idx name alias host user sport pport region note hostkey mode='' rsocks='' newmode=dynamic newrs=0 n dir
     _recovery_adopt >/dev/null 2>&1 || :
     while [ $# -gt 0 ]; do
         case "$1" in --force|-f) force=1 ;; *) want="$1" ;; esac
@@ -2310,17 +2688,27 @@ _proxy_node_use() {  # [--force] [node]
     fi
 
     if line=$(_node_lookup "$want"); then
-        IFS='|' read -r idx name alias host user sport pport rest <<< "$line"
+        IFS='|' read -r idx name alias host user sport pport region note hostkey mode rsocks <<< "$line"
         _node_ensure_alias "$line" || return 1
-    elif _ssh_config_has_alias "$want"; then
+    elif ! _gateway_name_reserved "$want" && _ssh_config_has_alias "$want"; then
         name="$want"; alias="$want"; pport=""
+        # Leaving a gateway: its HTTP port is not the VM's tinyproxy port.
+        [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" = dynamic ] || pport=8888
         echo "[Info] '$want' is not in the node catalogue but exists in ~/.ssh/config - using it as-is."
     else
+        _gateways_tsv >/dev/null || :
+        if _gateway_name_reserved "$want"; then
+            echo "[Err] '$want' is a gateway in $CLAUDE_PROXY_GATEWAYS, which cannot be used now (see above, or 'proxy-nodes gateway list'). Nothing changed." >&2
+        else
         echo "[Err] Unknown node '$want'. 'proxy-nodes' lists them ('proxy-nodes --refresh' fetches the latest)."
+        fi
         return 1
     fi
+    if [ "$mode" = relay ]; then newmode=relay newrs=$rsocks; fi
 
-    if [ "$alias" = "$CLAUDE_SSH_HOST" ]; then
+    # The same server is another route when one is a gateway, or a different gateway.
+    if [ "$alias" = "$CLAUDE_SSH_HOST" ] && [ "$newmode" = "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" ] && \
+       { [ "$newmode" = dynamic ] || { [ "$pport" = "$CLAUDE_REMOTE_PROXY_PORT" ] && [ "$newrs" = "${CLAUDE_REMOTE_SOCKS_PORT:-0}" ]; }; }; then
         echo "[OK] '$name' is already the active node ($alias)"
         return 0
     fi
@@ -2345,6 +2733,11 @@ _proxy_node_use() {  # [--force] [node]
     fi
 
     _conf_set CLAUDE_SSH_HOST "$alias" || return 1
+    _conf_set CLAUDE_SSH_SOCKS_MODE "$newmode" && _conf_set CLAUDE_REMOTE_SOCKS_PORT "$newrs" || return 1
+    if [ "$newmode" = relay ]; then
+        # A gateway is reached through its alias alone: a saved user, key or port belongs to the old server.
+        _conf_set CLAUDE_SSH_USER '' && _conf_set CLAUDE_SSH_KEY '' && _conf_set CLAUDE_SSH_PORT 22 || return 1
+    fi
     if [ -n "$pport" ]; then _conf_set CLAUDE_REMOTE_PROXY_PORT "$pport" || return 1; fi
     if [ $was_up -eq 1 ]; then
         echo "[Node] Switching the cc/cx tunnel to $name ($alias)..."
@@ -2355,8 +2748,9 @@ _proxy_node_use() {  # [--force] [node]
     if [ $was_up -eq 1 ]; then
         tunnel-start || return 1
         _recovery_adopt >/dev/null 2>&1 || :
-        if [ "$CLAUDE_SSH_HOST" != "$alias" ]; then
-            echo '[Err] Default-node switch did not establish the requested server. Run proxy-status.' >&2
+        if [ "$CLAUDE_SSH_HOST" != "$alias" ] || [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" != "$newmode" ] || \
+           { [ "$newmode" = relay ] && [ "$(_node_active_name)" != "$name" ]; }; then
+            echo '[Err] Default-node switch did not establish the requested route. Run proxy-status.' >&2
             return 1
         fi
         [ $env_on -eq 1 ] && proxy-on
@@ -2385,15 +2779,22 @@ _recovery_failure_report() {  # [slot dir]
 
 # tunnel-start <node> for a node that is not the default: its own owner and ports.
 _node_tunnel_up() {  # <node>
-    local line dir attempts=0 http='' socks='' alias=''
+    local line dir attempts=0 http='' socks='' alias='' fresh=1
     if ! command -v ssh >/dev/null 2>&1; then echo "[Err] 'ssh' not found - no tunnel is possible. Install an OpenSSH client."; return 1; fi
     if line=$(_node_lookup "$1"); then _node_ensure_alias "$line" || return 1; fi
     read -r http socks alias <<< "$(_node_ctx "$1" && echo "$CLAUDE_HTTP_PORT $CLAUDE_SOCKS_PORT $CLAUDE_SSH_HOST")"
     [ -n "$http" ] || return 1
     if _is_wsl 2>/dev/null; then _ensure_ssh_agent; fi
+    ! _recovery_owner_pid "$(_recovery_root)/$(_node_slot "$1")" >/dev/null 2>&1 || fresh=0
     dir=$(_recovery_owner_start claude "$1") || return 1
     while ! _port_in_use "$http" && [ $attempts -lt 20 ]; do sleep 0.5; attempts=$((attempts+1)); done
     if _port_in_use "$http"; then
+        _gateway_ports_owned "$1" "$dir" || return 1
+        if [ "$fresh" -eq 1 ] && line=$(_node_lookup "$1") && _node_line_is_gateway "$line"; then
+            # One request through a new gateway tunnel, so a refused forward is reported now.
+            _proxy_probe "$http" 6 >/dev/null 2>&1 || :
+            if _gateway_forward_blocked "$1" "$dir"; then _recovery_owner_stop "$dir" >/dev/null; return 1; fi
+        fi
         echo "[OK]  $1 tunnel up: HTTP 127.0.0.1:$http  SOCKS 127.0.0.1:$socks  -> $alias  (self-healing; this node only)"
         return 0
     fi
@@ -2422,6 +2823,7 @@ tunnel-start() {  # [node]
         fi
     fi
     _recovery_adopt >/dev/null 2>&1 || :   # use the live owner's tunnel, not stale settings
+    _socks_route_check || return 1
     # Everything below needs an ssh client, and without this guard the failure
     # is opaque: the backgrounded start swallows "command not found" and you get
     # a bare "tunnel failed to start" instead.
@@ -2520,7 +2922,7 @@ tunnel-start() {  # [node]
     if [ "${CLAUDE_TUNNEL_WATCHDOG:-1}" = "1" ]; then
         _watchdog_spawn
     else
-        _tunnel_ssh_args
+        _tunnel_ssh_args || return 1
         ssh -f ${_CP_SSH_ARGS[@]+"${_CP_SSH_ARGS[@]}"} 2>"$CLAUDE_TUNNEL_LOG"
     fi
 
@@ -2532,8 +2934,13 @@ tunnel-start() {  # [node]
 
     if _port_in_use "$CLAUDE_HTTP_PORT"; then
         echo "[OK]  SSH tunnel up:"
+        if [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" = relay ]; then
+            echo "       HTTP  127.0.0.1:$CLAUDE_HTTP_PORT -> gateway HTTP port $CLAUDE_REMOTE_PROXY_PORT on $CLAUDE_SSH_HOST   (Claude / Codex)"
+            echo "       SOCKS 127.0.0.1:$CLAUDE_SOCKS_PORT -> gateway SOCKS port $CLAUDE_REMOTE_SOCKS_PORT on $CLAUDE_SSH_HOST   (Chrome / apps)"
+        else
         echo "       HTTP  127.0.0.1:$CLAUDE_HTTP_PORT -> VM tinyproxy:$CLAUDE_REMOTE_PROXY_PORT   (Claude / Codex)"
         echo "       SOCKS 127.0.0.1:$CLAUDE_SOCKS_PORT                                   (Chrome / apps)"
+        fi
         if _watchdog_pid >/dev/null; then
             echo "       Watchdog on: reconnects by itself if the link drops (log: $CLAUDE_TUNNEL_LOG)"
         fi
@@ -2591,7 +2998,7 @@ tunnel-stop() {  # [node]
 
     for pid in $( { _listeners "$CLAUDE_HTTP_PORT"; _listeners "$CLAUDE_SOCKS_PORT"; } | sort -u ); do
         name=$(_proc_name "$pid")
-        if [ -z "$name" ] || _is_ssh_name "$name"; then
+        if { [ -z "$name" ] || _is_ssh_name "$name"; } && { [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" != relay ] || _relay_pid_ours "$pid"; }; then
             ssh_pids+=("$pid")
         else
             echo "[Skip] PID $pid ($name) on a tunnel port - another app, left alone"
@@ -2697,9 +3104,7 @@ _killswitch_check() {  # <http port> <socks port> [slot dir]
             # Without an owner (TUNNEL_WATCHDOG=0) there is no record: our tunnel is
             # the ssh that forwards this HTTP port and SOCKS port, as tunnel-start runs it.
             if [ "${CLAUDE_TUNNEL_WATCHDOG:-1}" != 1 ] && _is_ssh_name "$(_proc_name "$pid")"; then
-                case " $(ps -p "$pid" -o command= 2>/dev/null) " in
-                    *" -L $http:127.0.0.1:"*" -D $socks "*) continue ;;
-                esac
+                if ( CLAUDE_HTTP_PORT=$http CLAUDE_SOCKS_PORT=$socks; _ssh_cmd_is_tunnel "$(ps -ww -p "$pid" -o command= 2>/dev/null)" ); then continue; fi
             fi
             echo "[Kill switch] $(_proc_name "$pid" || :) (PID $pid) is on proxy port $port, not the tunnel - Claude/Codex traffic could go to it. Not launched."
             echo "              Fix: close that program, or move the tunnel: $fix"
@@ -2868,7 +3273,10 @@ _node_up() {  # <node> <provider>
     tunnel-start "$1" >&2 || return 1
     if _proxy_shared; then dir=shared
     else dir=$(_recovery_identity "$(_node_slot "$1")") || return 1; fi
-    _proxy_transport_wait "$2" "$http" "$socks" "$dir" >&2 || return 1
+    if ! _proxy_transport_wait "$2" "$http" "$socks" "$dir" >&2; then
+        [ "$dir" = shared ] || _gateway_forward_blocked "$1" "$dir" || :
+        return 1
+    fi
     _killswitch_check "$http" "$socks" "$dir" >&2 || return 1
     echo "$http $socks $dir"
 }
@@ -2885,6 +3293,7 @@ proxy-up() {
         # Read the saved transport without replacing caller function adapters.
         CLAUDE_SSH_HOST=jpvpn CLAUDE_SSH_USER='' CLAUDE_SSH_KEY='' CLAUDE_SSH_PORT=22
         CLAUDE_HTTP_PORT=8080 CLAUDE_SOCKS_PORT=1080 CLAUDE_REMOTE_PROXY_PORT=8888
+        CLAUDE_SSH_SOCKS_MODE=dynamic CLAUDE_REMOTE_SOCKS_PORT=0
         CLAUDE_NODE_HTTP_BASE=8180 CLAUDE_NODE_SOCKS_BASE=1180 CLAUDE_NODE_PORTS=''
         if [ -n "${CLAUDE_PROXY_CONF:-}" ] && [ -f "$CLAUDE_PROXY_CONF" ]; then
             bash -n "$CLAUDE_PROXY_CONF" 2>/dev/null && . "$CLAUDE_PROXY_CONF" || return 1
@@ -3245,8 +3654,13 @@ proxy-status() {
                 export CLAUDE_HTTP_PORT=$hport
                 note=" [fallback port]"
             fi
+            if [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" = relay ]; then
+                echo "[ON]  HTTP tunnel   : 127.0.0.1:$CLAUDE_HTTP_PORT -> gateway HTTP port $CLAUDE_REMOTE_PROXY_PORT on $CLAUDE_SSH_HOST (Claude / Codex)$note"
+                echo "[ON]  SOCKS tunnel  : 127.0.0.1:$CLAUDE_SOCKS_PORT -> gateway SOCKS port $CLAUDE_REMOTE_SOCKS_PORT on $CLAUDE_SSH_HOST (Chrome / apps)"
+            else
             echo "[ON]  HTTP tunnel   : 127.0.0.1:$CLAUDE_HTTP_PORT -> VM tinyproxy:$CLAUDE_REMOTE_PROXY_PORT (Claude / Codex)$note"
             echo "[ON]  SOCKS tunnel  : 127.0.0.1:$CLAUDE_SOCKS_PORT (Chrome / apps)"
+            fi
             if _watchdog_pid >/dev/null; then
                 echo "[ON]  Watchdog      : PID $(_watchdog_pid) - reconnects by itself"
             else
@@ -3320,7 +3734,13 @@ _proxy_doctor() {
     # --- profile + settings ---
     echo "$ok  Profile: $CLAUDE_PROXY_SELF (v$CLAUDE_PROXY_VERSION) - 'proxy-update --check' to see if a newer one exists"
     if [ -f "$CLAUDE_PROXY_CONF" ]; then
+        if [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" = dynamic ]; then
         echo "$ok  Settings: $CLAUDE_PROXY_CONF (server '$CLAUDE_SSH_HOST', VM proxy port $CLAUDE_REMOTE_PROXY_PORT)"
+        elif _socks_route_check 2>/dev/null; then
+            echo "$ok  Settings: $CLAUDE_PROXY_CONF (gateway on '$CLAUDE_SSH_HOST', server ports HTTP $CLAUDE_REMOTE_PROXY_PORT / SOCKS $CLAUDE_REMOTE_SOCKS_PORT)"
+        else
+            echo "$bad Settings: the default route is damaged (SSH_SOCKS_MODE '$CLAUDE_SSH_SOCKS_MODE', REMOTE_SOCKS_PORT '${CLAUDE_REMOTE_SOCKS_PORT:-}'). No tunnel starts until it is chosen again. Fix: proxy-nodes use <name>"
+        fi
     else
         echo "$warn No $CLAUDE_PROXY_CONF - using built-in defaults (server '$CLAUDE_SSH_HOST'). Fix: proxy-config edit (or re-run the setup wizard)"
     fi
@@ -3493,7 +3913,11 @@ _proxy_doctor() {
         nhttp=$(_recovery_record_get "$nd" http); nhost=$(_recovery_record_get "$nd" host)
         case "$(_proxy_probe "$nhttp" 8)" in
             ok*)    echo "$ok  Node tunnel ${nslot#node-} ($nhost, :$nhttp) answers" ;;
-            proxy*) echo "$bad Node tunnel ${nslot#node-} ($nhost): the VM's proxy answers but the request fails - check webproxy-status on $nhost" ;;
+            proxy*) if [ "$(_recovery_record_get "$nd" mode)" = relay ]; then
+                        echo "$bad Node tunnel ${nslot#node-} ($nhost): the gateway answers but the request fails - the provider refused it or cannot be reached. Ask the server's administrator; nothing falls back to a direct connection."
+                    else
+                        echo "$bad Node tunnel ${nslot#node-} ($nhost): the VM's proxy answers but the request fails - check webproxy-status on $nhost"
+                    fi ;;
             *)      echo "$bad Node tunnel ${nslot#node-} ($nhost, :$nhttp) does not answer. Fix: proxy-restart ${nslot#node-}" ;;
         esac
     done
@@ -3536,6 +3960,12 @@ _proxy_doctor() {
 # tell a hung local tunnel apart from a problem on the VM.
 _doctor_vm_check() {
     local out rc cc hc direct
+    if [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" != dynamic ]; then
+        # No command is run on a gateway's server: the account may allow forwarding only.
+        echo "       This route is a gateway: $CLAUDE_SSH_HOST forwards to its HTTP port $CLAUDE_REMOTE_PROXY_PORT and its SOCKS port ${CLAUDE_REMOTE_SOCKS_PORT:-0}, and the provider is reached from there."
+        echo "       Try: proxy-restart. If it stays like this, the gateway on the server is down or the provider refuses it: ask the server's administrator. Nothing falls back to a direct connection."
+        return
+    fi
     _ssh_dest_args
     out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 ${_CP_SSH_DEST[@]+"${_CP_SSH_DEST[@]}"} \
           "curl -s -o /dev/null -m 10 -w '%{http_connect} %{http_code}' -x http://127.0.0.1:$CLAUDE_REMOTE_PROXY_PORT https://api.anthropic.com/; echo \" \$?\"" 2>/dev/null)
@@ -3700,6 +4130,7 @@ _conf_active_ports() {
         http=$(_recovery_record_get "$dir" http)
         socks=$(_recovery_record_get "$dir" socks)
         remote=$(_recovery_record_get "$dir" remote)
+        [ "$(_recovery_record_get "$dir" mode)" != relay ] || remote="$remote/$(_recovery_record_get "$dir" rsocks)"
         sshport=$(_conf_active_ssh_port "$dir"); sshport=${sshport:-unknown}
         printf '  %-16s %-22s %-7s %-7s %-7s %s\n' "$slot" "$host" "$http" "$socks" "$remote" "$sshport"
         found=1
@@ -3741,12 +4172,15 @@ _conf_port_summary() {
     printf 'Saved default ports: HTTP %s | SOCKS %s | remote proxy %s | SSH %s\n' \
         "$_CLAUDE_SAVED_HTTP_PORT" "$_CLAUDE_SAVED_SOCKS_PORT" \
         "$_CLAUDE_SAVED_REMOTE_PROXY_PORT" "$_CLAUDE_SAVED_SSH_PORT"
+    if [ "${_CLAUDE_SAVED_SSH_SOCKS_MODE:-dynamic}" = relay ]; then
+        printf 'Saved default route: a gateway (server SOCKS port %s; the remote proxy port above is its HTTP port)\n' "${_CLAUDE_SAVED_REMOTE_SOCKS_PORT:-0}"
+    fi
     printf 'Saved node bases: HTTP %s | SOCKS %s (base + node slot)\n' \
         "$_CLAUDE_SAVED_NODE_HTTP_BASE" "$_CLAUDE_SAVED_NODE_SOCKS_BASE"
     _conf_active_ports
     _conf_node_plan_summary
-    if [ "$CLAUDE_HTTP_PORT:$CLAUDE_SOCKS_PORT:$CLAUDE_REMOTE_PROXY_PORT:$CLAUDE_SSH_PORT" != \
-         "$_CLAUDE_SAVED_HTTP_PORT:$_CLAUDE_SAVED_SOCKS_PORT:$_CLAUDE_SAVED_REMOTE_PROXY_PORT:$_CLAUDE_SAVED_SSH_PORT" ]; then
+    if [ "$CLAUDE_HTTP_PORT:$CLAUDE_SOCKS_PORT:$CLAUDE_REMOTE_PROXY_PORT:$CLAUDE_SSH_PORT:${CLAUDE_SSH_SOCKS_MODE:-dynamic}:${CLAUDE_REMOTE_SOCKS_PORT:-0}" != \
+         "$_CLAUDE_SAVED_HTTP_PORT:$_CLAUDE_SAVED_SOCKS_PORT:$_CLAUDE_SAVED_REMOTE_PROXY_PORT:$_CLAUDE_SAVED_SSH_PORT:${_CLAUDE_SAVED_SSH_SOCKS_MODE:-dynamic}:${_CLAUDE_SAVED_REMOTE_SOCKS_PORT:-0}" ]; then
         echo 'Saved defaults differ from the running main tunnel.'
         echo '  Keep running ports: proxy-config use-active'
         echo '  Apply saved ports:  proxy-restart (relaunch apps afterward if local ports change)'
@@ -3896,10 +4330,18 @@ proxy-config() {
                 echo '[Err] No active main tunnel. Run cc first, or choose ports with proxy-config edit.' >&2
                 return 1
             fi
+            _socks_route_check || return 1
             _conf_set HTTP_PORT "$CLAUDE_HTTP_PORT" && \
                 _conf_set SOCKS_PORT "$CLAUDE_SOCKS_PORT" && \
                 _conf_set SSH_PORT "$CLAUDE_SSH_PORT" && \
                 _conf_set REMOTE_PROXY_PORT "$CLAUDE_REMOTE_PROXY_PORT" || return 1
+            # The route is saved whole: a server port of one route with the server or
+            # SOCKS side of another is not a route.
+            if [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" != "${_CLAUDE_SAVED_SSH_SOCKS_MODE:-dynamic}" ] || [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" = relay ]; then
+                _conf_set SSH_HOST "$CLAUDE_SSH_HOST" && _conf_set SSH_USER "$CLAUDE_SSH_USER" && _conf_set SSH_KEY "$CLAUDE_SSH_KEY" || return 1
+            fi
+            _conf_set SSH_SOCKS_MODE "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" && \
+                _conf_set REMOTE_SOCKS_PORT "${CLAUDE_REMOTE_SOCKS_PORT:-0}" || return 1
             _conf_after_save
             ;;
         set)
@@ -3915,6 +4357,10 @@ proxy-config() {
             case "${k#CLAUDE_}" in
                 NODE_PORTS) echo '[Err] Use proxy-config edit to change the per-node port table.' >&2; return 1;;
                 PROXY_MODE) case "$3" in managed|shared) :;; *) echo '[Err] PROXY_MODE must be managed or shared.' >&2; return 1;; esac;;
+                SSH_SOCKS_MODE|REMOTE_SOCKS_PORT)
+                    # The two belong to one route, with its server and HTTP port: half a change would be refused at the next start.
+                    echo "[Err] ${k#CLAUDE_} is part of the default route and is not set by hand. Choose the route: proxy-nodes use <name>  (a gateway from 'proxy-nodes gateway list', or an ordinary node)." >&2
+                    return 1;;
                 HTTP_PORT|SOCKS_PORT|REMOTE_PROXY_PORT|SSH_PORT|NODE_HTTP_BASE|NODE_SOCKS_BASE)
                     _conf_port_valid "$3" || { echo "[Err] ${k#CLAUDE_} must be a port from 1 to 65535, without leading zeroes." >&2; return 1; };;
             esac
@@ -4196,7 +4642,7 @@ chrome-proxy() {  # [node] [--profile name] [url] | --list [node]
             --profile=*)  profile="${a#--profile=}"; continue ;;
             --check)      check=1; continue ;;
         esac
-        if [ -z "$node" ] && { line=$(_node_lookup "$a") || { _ssh_config_has_alias "$a" && line="|$a|$a|"; }; }; then
+        if [ -z "$node" ] && { line=$(_node_lookup "$a") || { ! _gateway_name_reserved "$a" && _ssh_config_has_alias "$a" && line="|$a|$a|"; }; }; then
             node="$a"
         else
             if [ -z "$node" ] && printf '%s\n' "$a" | LC_ALL=C grep -Eq '^[A-Za-z][A-Za-z0-9]*$'; then
@@ -4737,8 +5183,12 @@ cc-manual() {  # [node] [--copy tunnel|check|claude|codex|chrome]
             if _proxy_shared; then
                 printf 'tunnel|Tunnel: shared mode - the account serving this proxy runs it. Nothing to start here.|\n'
             else
-                _tunnel_ssh_args
+                _tunnel_ssh_args || exit 1
+                if [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" = relay ]; then
+                    printf 'tunnel|1) Tunnel - run it in its own terminal and keep it open (Ctrl-C stops it). Port %s = HTTP proxy for Claude/Codex, port %s = SOCKS5 for Chrome, both through the gateway.|ssh' "$http" "$socks"
+                else
                 printf 'tunnel|1) Tunnel - run it in its own terminal and keep it open (Ctrl-C stops it). -L %s = HTTP proxy for Claude/Codex, -D %s = SOCKS5 for Chrome.|ssh' "$http" "$socks"
+                fi
                 printf ' %s' "$(for a in "${_CP_SSH_ARGS[@]}"; do printf '%s\n' "$(_q "$a")"; done | tr '\n' ' ' | sed 's/ $//')"; echo
             fi
             printf "check|2) Check - prints a number such as 404 or 200 (000 means the tunnel is not up).|curl -sS -o /dev/null -w '%%{http_code}\\\\n' -x %s https://api.anthropic.com\n" "$url"

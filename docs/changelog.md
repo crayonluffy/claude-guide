@@ -2,6 +2,47 @@
 
 From 2.8.0, each version has one tag, `v<version>`, and a [GitHub release](https://github.com/crayonluffy/claude-guide/releases) with its release notes.
 
+### 2.14.0: gateway nodes, and a status panel in the Windows tray
+
+- **A node can be a gateway.** A gateway is a proxy on a server that you
+  already reach with SSH. It sends the traffic on through a paid proxy address
+  (for example from IPRoyal), so the websites see that address. The login for
+  the paid proxy stays on the server: your computer needs only its SSH alias
+  and key, as before. Register a gateway with
+  `proxy-nodes gateway add iproyal-us usvpn 13128 13129`, then use it as any
+  node: `cc --node iproyal-us`, `chrome-proxy iproyal-us`,
+  `proxy-nodes use iproyal-us`. Refer to
+  [Gateway nodes](proxy-nodes.md#gateway-nodes-a-paid-proxy-behind-your-own-server).
+- **Several gateways can use one server.** Each gateway has its own name, its
+  own local ports and its own tunnel. Thus a US address and a Japan address
+  can be open at the same time. The ordinary node of that server does not
+  change.
+- **A gateway does not go out a different way.** Its tunnel forwards the local
+  HTTP port and the local SOCKS port to the gateway on the server. If the
+  gateway or the paid proxy does not answer, the requests fail. They do not go
+  out from the address of the server, through a different gateway, or directly.
+- Gateways are for one user: they are in `~/.claude-proxy.gateways`. The node
+  list, the DNS records and `~/.ssh/config` do not change, and registration
+  makes no SSH connection. A profile older than 2.14.0 does not show them.
+- **For the administrator:** [`scripts/gateway`](https://github.com/crayonluffy/claude-guide/blob/main/scripts/gateway) contains the server
+  part: one `systemd` service for each paid address, which listens only on
+  `127.0.0.1`. It uses GOST 3.3.3; the installer examines the SHA-256 of the
+  download before it installs it.
+- **Windows: one tray icon and a status panel.** All connections share one
+  tray icon; before, each connection added its own. The icon shows the overall
+  state. Click it, or open **Claude Proxy** from the Start menu, to see a card
+  for each connection with its status, the Claude and Codex states, and the
+  buttons **Connect** or **Disconnect**, and **Reconnect**. **Disconnect** and
+  **Reconnect** ask first and tell you how many open sessions use the
+  connection. The panel follows the light or dark theme of Windows. Refer to
+  [Troubleshooting](troubleshooting.md). A connection that already runs keeps
+  the old icon until you restart it.
+- **Windows:** a port with only one listener (for example a program that
+  listens on `127.0.0.1` but not on IPv6) was read as free. A tunnel on such a
+  port was reported as "did not start", and the search for a free port could
+  select a port that was in use. Tunnels of this profile listen on IPv4 and
+  IPv6, thus they were not affected before gateways.
+
 ### 2.13.10 (macOS): older Macs
 
 - **`cc-install` and the installer work on an older Mac.** Before, they tried

@@ -1,0 +1,34 @@
+[Unit]
+Description=Private IPRoyal SSH gateway (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+LoadCredential=routes:/etc/iproyal-gateway/routes.json
+# configure-service writes the selected protected upstream reference into
+# this instance's drop-in. Without setup, the missing credential fails closed.
+RuntimeDirectory=iproyal-gateway-%i
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 /usr/local/lib/iproyal-gateway/iproyal_gateway.py run --route %i --routes %d/routes --credentials %d/upstream --runtime /run/iproyal-gateway-%i --binary /opt/iproyal-gateway/gost-3.3.3
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+# The engine can include upstream diagnostic details; keep its output private.
+# Safe validation output is available through iproyal_gateway.py validate.
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

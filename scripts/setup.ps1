@@ -375,6 +375,12 @@ try {
 $needShortcut = $false
 if ($profileInstalled) {
     . $profilePath
+    if (Get-Command New-RecoveryPanelShortcut -ErrorAction SilentlyContinue) {
+        try {
+            $null=New-RecoveryPanelShortcut
+            Write-Host '[OK] Open Claude Proxy from the Windows Start menu to manage your connections.' -ForegroundColor Green
+        } catch {Write-Host "[Warn] Could not create the Claude Proxy Start menu shortcut: $($_.Exception.Message)" -ForegroundColor Yellow}
+    }
     switch (_ensure-loader) {
         'ok'       { Write-Host "[OK] `$PROFILE already loads it" -ForegroundColor Green }
         'added'    { Write-Host "[OK] Added one loader line to `$PROFILE (your other profile content is untouched)" -ForegroundColor Green }
