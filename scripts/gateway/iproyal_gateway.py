@@ -201,11 +201,13 @@ def configure_service(routes_path, name, unit_dir):
     settings = read_settings(routes_path)
     build_config(settings, name)  # Validate source files before changing service configuration.
     reference = credential_reference(settings, name)
-    def quote(value):
-        return json.dumps(value.replace("%", "%%"), ensure_ascii=False)
+    def literal(value):
+        # systemd takes ID:PATH as it stands; only '%' is special there. Quotes
+        # would become part of the value and the unit fails at step CREDENTIALS.
+        return value.replace("%", "%%")
     content = ("[Service]\nLoadCredential=\nLoadCredential="
-               + quote("routes:" + str(routes_path)) + "\nLoadCredential="
-               + quote("upstream:" + str(reference)) + "\n")
+               + literal("routes:" + str(routes_path)) + "\nLoadCredential="
+               + literal("upstream:" + str(reference)) + "\n")
     path = Path(unit_dir) / ("iproyal-gateway@" + name + ".service.d") / "20-credentials.conf"
     write_private_text(path, content)
     return path

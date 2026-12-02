@@ -77,7 +77,12 @@ class GatewayTests(unittest.TestCase):
         for name, expected in (("us", self.auth), ("jp", other)):
             path = gateway.configure_service(routes, name, self.root / "systemd")
             text = path.read_text()
-            self.assertIn("upstream:" + str(expected).replace("\\", "\\\\"), text)
+            # systemd reads LoadCredential=ID:PATH as it stands. With the value in
+            # quotes the unit fails at step CREDENTIALS (seen on systemd 257).
+            self.assertEqual(text.splitlines(), [
+                "[Service]", "LoadCredential=",
+                "LoadCredential=routes:" + str(routes).replace("%", "%%"),
+                "LoadCredential=upstream:" + str(expected).replace("%", "%%")])
             self.assertNotIn(self.password, text)
             self.assertNotIn("japan-password", text)
 
