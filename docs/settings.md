@@ -19,6 +19,7 @@ Kill switch, recovery and alert settings are on [Kill switch, recovery and alert
 | `CLAUDE_SSH_PORT` | `22` | |
 | `CLAUDE_HTTP_PORT` | `8080` | The local HTTP port. The tunnel forwards it to the VM proxy (Claude and Codex). |
 | `CLAUDE_REMOTE_PROXY_PORT` | `8888` | The tinyproxy port on the VM (webproxy-manager). |
+| `CLAUDE_SSH_SOCKS_MODE` / `CLAUDE_REMOTE_SOCKS_PORT` | `dynamic` / `0` | Written by `proxy-nodes use <gateway>` (2.14+): `relay` and the SOCKS port of the gateway on the server. Do not set them by hand. Refer to [Gateway nodes](proxy-nodes.md#gateway-nodes-a-paid-proxy-behind-your-own-server). |
 | `CLAUDE_SOCKS_PORT` | `1080` | The local SOCKS5 port (Chrome and other applications). |
 | `CLAUDE_NODE_HTTP_BASE` | `8180` | The first HTTP port for the node tunnels (`cc --node <node>`). Refer to [Nodes](proxy-nodes.md). |
 | `CLAUDE_NODE_SOCKS_BASE` | `1180` | The first SOCKS port for the node tunnels (`chrome-proxy <node>`). Refer to [Nodes](proxy-nodes.md). |
@@ -46,6 +47,7 @@ The same keys without the `CLAUDE_` prefix, in `~\.claude-proxy.conf.psd1`.
 | `SSH_PORT` | `22` | |
 | `HTTP_PORT` | `8080` | The local HTTP port. The tunnel forwards it to the VM proxy (Claude and Codex). |
 | `REMOTE_PROXY_PORT` | `8888` | The tinyproxy port on the VM (webproxy-manager). |
+| `SSH_SOCKS_MODE` / `REMOTE_SOCKS_PORT` | `'dynamic'` / `0` | Written by `proxy-nodes use <gateway>` (2.14+): `relay` and the SOCKS port of the gateway on the server. Do not set them by hand. Refer to [Gateway nodes](proxy-nodes.md#gateway-nodes-a-paid-proxy-behind-your-own-server). |
 | `SOCKS_PORT` | `1080` | The local SOCKS5 port (Chrome and other applications). |
 | `NODE_HTTP_BASE` | `8180` | The first HTTP port for the node tunnels (`cc --node <node>`). Refer to [Nodes](proxy-nodes.md). |
 | `NODE_SOCKS_BASE` | `1180` | The first SOCKS port for the node tunnels (`chrome-proxy <node>`). Refer to [Nodes](proxy-nodes.md). |

@@ -109,6 +109,42 @@ The output of `chrome-proxy --list` looks like this:
 
 ---
 
+## Gateway nodes (a paid proxy behind your own server)
+
+From **2.14**, a node can be a **gateway**. A gateway is a proxy that the administrator runs on a server that you already reach with SSH. It sends the traffic on through a paid proxy address (for example from IPRoyal). The websites see that address, not the address of the server.
+
+- The login for the paid proxy stays on the server. Your computer needs only the SSH alias and the key that you have.
+- One server can have several gateways, for example one US address and one Japan address. Each gateway is a node with its own name, its own local ports and its own tunnel.
+- If the gateway or the paid proxy does not answer, the requests fail. They do not go out a different way.
+
+The administrator gives you four values: a name, the SSH alias of the server, and the two ports of the gateway on the server (HTTP, then SOCKS). Register the gateway one time:
+
+```bash
+proxy-nodes gateway add iproyal-us usvpn 13128 13129
+```
+
+Then use it as any node:
+
+| To do this | Type |
+|-----------|---------|
+| Send Claude or Codex in this terminal through the gateway | `cc --node iproyal-us` / `cx --node iproyal-us` |
+| Open a Chrome window through the gateway | `chrome-proxy iproyal-us` |
+| Start only its tunnel (for a different program, for example Clash) | `tunnel-start iproyal-us` |
+| Make the gateway the default for all new terminals | `proxy-nodes use iproyal-us` |
+| See your gateways | `proxy-nodes gateway list` |
+| Remove a gateway | `proxy-nodes gateway remove iproyal-us` |
+
+The commands are the same on Windows, macOS, Linux and WSL.
+
+- **The name** is yours to select. It cannot be `main`, the name of a node, or an alias in `~/.ssh/config`. The SSH alias must be in `~/.ssh/config` already: the profile does not make it and does not change it.
+- **Registration is local.** It writes one line to `~/.claude-proxy.gateways` and makes no SSH connection. The file contains the name, the alias and the two ports. It does not contain the address or the login of the paid proxy.
+- **The local ports** are different from the ports on the server. `proxy-status` shows them when the tunnel is up, and `proxy-config` shows the plan. To give a gateway a specific pair, use `NODE_PORTS` in `proxy-config edit`.
+- **A different program** (Clash, a browser extension) can use the local SOCKS port of the gateway without a user name or a password. Start the tunnel first with `tunnel-start iproyal-us`. The tunnel does not start when you log in to the computer.
+- **You cannot remove** a gateway while its tunnel runs or while it is the default. Stop it with `tunnel-stop iproyal-us`, or select a different default with `proxy-nodes use <node>`.
+- The ordinary node of the same server (`us`, alias `usvpn`) continues to work as before. `cc --node us` goes out from the address of the server.
+
+For the administrator: [`scripts/gateway`](https://github.com/crayonluffy/claude-guide/blob/main/scripts/gateway) contains the server part and its instructions.
+
 ## Settings for nodes
 
 | macOS / Linux key | Windows key | Default | Meaning |

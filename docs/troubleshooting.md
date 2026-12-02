@@ -174,6 +174,22 @@ How the kill switch uses Claude's `settings.json`: [Kill switch, recovery and al
 | `ssh alias 'jpvpn' points to X, the catalogue says Y` | Your alias is older than the domain setup. Change `HostName` in `~/.ssh/config`. Or delete that `Host` block and type `proxy-nodes --refresh`. |
 | `Several nodes share slot(s) …` | Two nodes have the same `slot`. Tell your admin. Until the admin corrects it, do not open Chrome through these two nodes at the same time. |
 
+### Gateway nodes
+
+Refer to [Gateway nodes](proxy-nodes.md#gateway-nodes-a-paid-proxy-behind-your-own-server).
+
+| Message or symptom | Fix |
+|---|---|
+| `Unknown node 'iproyal-us'`, but you registered it | Type `proxy-nodes gateway list`. If it reports a line of `~/.claude-proxy.gateways`, correct that line or delete it and register the gateway again. No gateway is available while the file has an incorrect line. |
+| The gateway name `conflicts` with `main`, a node or an SSH alias | Select a name of its own, for example `iproyal-us`. The alias of the server (`usvpn`) is the second value, not the name. |
+| The SSH alias of a gateway is missing from `~/.ssh/config` | A gateway uses an alias that you already have. Put the `Host` entry back. The profile does not make it. |
+| The tunnel of a gateway does not start: `ssh` reports that a port forward was refused | Your account on the server does not permit forwarding to the gateway ports. Ask the administrator to permit `127.0.0.1:13128` and `127.0.0.1:13129` (the two ports that you registered). |
+| A gateway is up, but requests fail | The paid proxy refused the request or does not answer. Type `proxy-restart iproyal-us`. If it stays the same, ask the administrator of the server. The requests do not go out a different way. |
+| A port of a gateway `is held by another program`, or is `foreign` | A different program (also a different `ssh`) listens on the local port of the gateway. The profile does not use it and does not stop it. Close that program, then type `proxy-restart iproyal-us`. |
+| `SSH_SOCKS_MODE must be dynamic ... or relay`, or `A gateway route needs ...` | The saved default route is not complete. Select it again: `proxy-nodes use <name>`. No tunnel starts before that. |
+| Clash (or a different program) cannot connect through the gateway after you start the computer | The tunnel does not start at login. Type `tunnel-start iproyal-us`, or connect it in the tray on Windows. Use the local SOCKS port from `proxy-status`, without a user name or a password. |
+| Port `11080` on the server | That is the older raw relay. It needs the login of the paid proxy and is not a gateway. |
+
 ## Chrome (`chrome-proxy`)
 
 | Message or symptom | Fix |
