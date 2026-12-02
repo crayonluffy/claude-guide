@@ -7,12 +7,13 @@ from pathlib import Path
 import socket
 import socketserver
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 
-from tests.test_iproyal_gateway import gateway
+from tests.test_iproyal_gateway import gateway, ROOT
 
 BINARY = os.environ.get("GOST_TEST_BINARY")
 
@@ -119,10 +120,22 @@ class GatewayIntegration(unittest.TestCase):
                     process.wait()
 
     def start_route(self, route):
-        path = self.root / route / "gost.json"
-        gateway.write_private_config(path, gateway.build_config(self.settings, route))
-        process = subprocess.Popen([BINARY, "-C", str(path)],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        routes_path = self.root / "routes.json"
+        gateway.write_private_config(routes_path, self.settings)
+        gateway.configure_service(routes_path, route, self.root / "systemd")
+        credentials_dir = self.root / (route + "-credentials")
+        credentials_dir.mkdir(mode=0o700, exist_ok=True)
+        copied = credentials_dir / "upstream"
+        if copied.exists():
+            copied.chmod(0o600)
+        copied.write_bytes(gateway.credential_reference(self.settings, route).read_bytes())
+        copied.chmod(0o440)
+        env = dict(os.environ, CREDENTIALS_DIRECTORY=str(credentials_dir))
+        process = subprocess.Popen([
+            sys.executable, str(ROOT / "scripts/gateway/iproyal_gateway.py"), "run",
+            "--routes", str(routes_path), "--route", route, "--credentials", str(copied),
+            "--runtime", str(self.root / route), "--binary", BINARY], env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.processes.append(process)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -185,6 +198,20 @@ class GatewayIntegration(unittest.TestCase):
                 self.assertIn((1, "connect-fixture.invalid", 443), self.servers[route].targets)
             finally:
                 connection.close()
+
+    def test_service_entrypoint_uses_distinct_route_credentials(self):
+        self.stop_processes()
+        for route in ("us", "jp"):
+            credentials = self.root / (route + "-login.json")
+            auth = (route + "-user", route + ":private-password")
+            self.servers[route].auth = auth
+            credentials.write_text(json.dumps(dict(zip(("username", "password"), auth))))
+            credentials.chmod(0o600)
+            self.settings["routes"][route]["credentials_file"] = str(credentials)
+            self.start_route(route)
+        for route in ("us", "jp"):
+            self.assertEqual(self.http(route), (200, route.upper()))
+            self.assertEqual(self.socks(route), route.upper())
 
     def test_rejected_credentials_do_not_fall_back_to_second_route(self):
         self.servers["us"].auth = ("reject", "reject")

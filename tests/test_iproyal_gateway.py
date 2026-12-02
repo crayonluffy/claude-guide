@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import sys
 import unittest
 from unittest.mock import patch
 import io
@@ -55,6 +56,46 @@ class GatewayTests(unittest.TestCase):
         self.settings["routes"]["jp"]["credentials_file"] = str(self.root / "missing")
         with self.assertRaisesRegex(gateway.GatewayError, "disabled"):
             self.config("jp")
+
+    def test_enabling_japan_without_its_endpoint_cannot_inherit_us(self):
+        self.settings["routes"]["jp"]["enabled"] = True
+        with self.assertRaisesRegex(gateway.GatewayError, "endpoint"):
+            self.config("jp")
+
+    def test_explicit_null_upstream_is_a_safe_validation_error(self):
+        self.settings["routes"]["us"]["upstream"] = None
+        with self.assertRaises(gateway.GatewayError):
+            self.config()
+
+    def test_service_setup_selects_each_routes_declared_credential_reference(self):
+        other = self.root / "japan.txt"
+        other.write_text("jp.invalid:12323:japan-user:japan-password")
+        other.chmod(0o600)
+        self.settings["routes"]["jp"].update(enabled=True, credentials_file=str(other))
+        routes = self.root / "routes.json"
+        routes.write_text(json.dumps(self.settings))
+        for name, expected in (("us", self.auth), ("jp", other)):
+            path = gateway.configure_service(routes, name, self.root / "systemd")
+            text = path.read_text()
+            self.assertIn("upstream:" + str(expected).replace("\\", "\\\\"), text)
+            self.assertNotIn(self.password, text)
+            self.assertNotIn("japan-password", text)
+
+    @unittest.skipIf(os.name == "nt", "POSIX systemd credential modes")
+    def test_systemd_private_group_read_copy_is_supported_but_ordinary_files_are_not(self):
+        credentials_dir = self.root / "credentials"
+        credentials_dir.mkdir(mode=0o700)
+        copied = credentials_dir / "upstream"
+        copied.write_text(self.auth.read_text())
+        copied.chmod(0o440)
+        with self.assertRaises(gateway.GatewayError):
+            self.config(credential_path=copied)
+        with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": str(credentials_dir)}):
+            cfg = self.config(credential_path=copied)
+            self.assertEqual(cfg["chains"][0]["hops"][0]["nodes"][0]["addr"], "127.0.0.1:12323")
+            copied.chmod(0o444)
+            with self.assertRaises(gateway.GatewayError):
+                self.config(credential_path=copied)
 
     def test_two_routes_can_share_credentials_but_override_endpoint(self):
         self.settings["routes"]["jp"].update(
@@ -122,7 +163,7 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(list(path.parent.iterdir()), [path])
 
-    @unittest.skipIf(os.name == "nt", "Linux AMD64 installer")
+    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine in ("x86_64", "amd64"), "Linux AMD64 installer")
     def test_bad_download_checksum_preserves_existing_binary(self):
         binary = self.root / "gost"
         binary.write_bytes(b"existing verified binary")

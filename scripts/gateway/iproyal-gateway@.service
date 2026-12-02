@@ -7,7 +7,8 @@ Wants=network-online.target
 Type=simple
 DynamicUser=yes
 LoadCredential=routes:/etc/iproyal-gateway/routes.json
-LoadCredential=upstream:/etc/iproyal-gateway/credentials/shared.json
+# configure-service writes the selected protected upstream reference into
+# this instance's drop-in. Without setup, the missing credential fails closed.
 RuntimeDirectory=iproyal-gateway-%i
 RuntimeDirectoryMode=0700
 ExecStart=/usr/bin/python3 /usr/local/lib/iproyal-gateway/iproyal_gateway.py run --route %i --routes %d/routes --credentials %d/upstream --runtime /run/iproyal-gateway-%i --binary /opt/iproyal-gateway/gost-3.3.3

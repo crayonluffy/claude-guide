@@ -37,7 +37,7 @@ def port(value):
 
 def absolute_path(value):
     if (not isinstance(value, str) or not Path(value).is_absolute()
-            or any(c in value for c in "\r\n\x00")):
+            or any(ord(c) < 32 for c in value)):
         raise GatewayError("credential/configuration path must be absolute")
     return Path(value)
 
@@ -74,12 +74,14 @@ def validate_settings(settings):
             used.add(p)
         if route.get("credentials_file") is not None:
             absolute_path(route["credentials_file"])
-        upstream = route.get("upstream")
-        if upstream is not None:
+        if "upstream" in route:
+            upstream = route["upstream"]
             if not isinstance(upstream, dict):
                 raise GatewayError("upstream must contain host and port")
             host(upstream.get("host"))
             port(upstream.get("port"))
+        elif route["enabled"] and name != "us" and not route.get("credentials_file"):
+            raise GatewayError("enabled route requires its own endpoint or credential export")
     return settings
 
 
@@ -103,8 +105,15 @@ def credential_reference(settings, name):
 def read_credentials(path):
     try:
         path = Path(path)
-        if os.name != "nt" and stat.S_IMODE(path.stat().st_mode) & 0o077:
-            raise GatewayError("credential file must be private (mode 0600)")
+        if os.name != "nt":
+            mode = stat.S_IMODE(path.stat().st_mode)
+            directory = os.environ.get("CREDENTIALS_DIRECTORY")
+            # systemd credentials can be root:service-group 0440 inside a
+            # private, read-only credential mount. Ordinary sources stay 0600.
+            systemd_copy = (directory and path.resolve().parent == Path(directory).resolve()
+                            and path.name == "upstream")
+            if mode & (0o037 if systemd_copy else 0o077):
+                raise GatewayError("credential file must be private (mode 0600)")
         text = path.read_text(encoding="utf-8").rstrip("\r\n")
         if text.startswith("{"):
             data = json.loads(text)
@@ -161,7 +170,7 @@ def build_config(settings, name, credential_path=None):
     }
 
 
-def write_private_config(path, config):
+def write_private_text(path, text):
     path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.is_symlink():
@@ -169,14 +178,37 @@ def write_private_config(path, config):
     fd, temporary = tempfile.mkstemp(prefix=".gateway-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(config, stream, ensure_ascii=True)
-            stream.write("\n")
+            stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+def write_private_config(path, config):
+    write_private_text(path, json.dumps(config, ensure_ascii=True) + "\n")
+
+
+def configure_service(routes_path, name, unit_dir):
+    """Resolve protected credential references into a route-specific drop-in.
+
+    Run this again after changing a credential reference, then daemon-reload
+    and restart only that route. Runtime instances never guess a shared login.
+    """
+    routes_path = absolute_path(str(routes_path))
+    settings = read_settings(routes_path)
+    build_config(settings, name)  # Validate source files before changing service configuration.
+    reference = credential_reference(settings, name)
+    def quote(value):
+        return json.dumps(value.replace("%", "%%"), ensure_ascii=False)
+    content = ("[Service]\nLoadCredential=\nLoadCredential="
+               + quote("routes:" + str(routes_path)) + "\nLoadCredential="
+               + quote("upstream:" + str(reference)) + "\n")
+    path = Path(unit_dir) / ("iproyal-gateway@" + name + ".service.d") / "20-credentials.conf"
+    write_private_text(path, content)
+    return path
 
 
 def install_engine(destination):
@@ -221,6 +253,10 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     install = commands.add_parser("install-engine")
     install.add_argument("--destination", required=True)
+    configure = commands.add_parser("configure-service")
+    configure.add_argument("--routes", required=True)
+    configure.add_argument("--route", required=True)
+    configure.add_argument("--unit-dir", default="/etc/systemd/system")
     for command in ("validate", "run"):
         p = commands.add_parser(command)
         p.add_argument("--routes", required=True)
@@ -234,6 +270,10 @@ def main(argv=None):
         if args.command == "install-engine":
             install_engine(args.destination)
             print("installed verified GOST " + GOST_VERSION)
+            return 0
+        if args.command == "configure-service":
+            configure_service(args.routes, args.route, args.unit_dir)
+            print("configured route credential references; daemon-reload and restart the affected route")
             return 0
         settings = read_settings(args.routes)
         config = build_config(settings, args.route, args.credentials)
