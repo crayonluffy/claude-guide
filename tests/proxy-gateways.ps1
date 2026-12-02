@@ -245,3 +245,18 @@ Use-NodeContext $a {
     Assert (-not (Invoke-NodeUp route-a 6>$null)) 'provider would accept a direct SSH occupant of the gateway ports'
 }
 'PASS: managed gateway clients reject a wrong-port owner before sending a probe'
+
+& {
+    # A gateway's forwards listen on 127.0.0.1 only: one listener, not the usual IPv4 + IPv6 pair.
+    # The real cmdlet, not the stand-in from above: the fault was in counting its single result.
+    function Get-NetTCPConnection { param($LocalPort,$State,$ErrorAction) NetTCPIP\Get-NetTCPConnection -LocalPort $LocalPort -State $State -ErrorAction SilentlyContinue }
+    $listener=New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback),0
+    $listener.Start()
+    try {
+        $port=$listener.LocalEndpoint.Port
+        Assert (@(Get-NetTCPConnection -LocalPort $port -State Listen).Count -eq 1) 'the test listener is not a single loopback listener'
+        Assert (Test-Port $port) 'a port with one IPv4 loopback listener is reported as free'
+    } finally { $listener.Stop() }
+    Assert (-not (Test-Port $port)) 'a closed port is reported as in use'
+}
+'PASS: a port with a single loopback listener counts as in use'

@@ -177,14 +177,17 @@ function Test-Port {
     param([int]$Port)
     # -State Listen: a port is only "in use" if something actually LISTENS on it.
     # Without it, half-dead connections make a broken tunnel look alive.
-    return ((Get-LoopbackListener $Port).Count -gt 0)
+    # @(): one listener comes back as a single CIM object, and Windows PowerShell 5.1
+    # gives that no .Count. A gateway's forwards listen on 127.0.0.1 only (one
+    # listener); the usual IPv4 + IPv6 pair hid this.
+    return (@(Get-LoopbackListener $Port).Count -gt 0)
 }
 
 # First free port at or after $Start (returns 0 if none within 20).
 function Find-FreePort {
     param([int]$Start)
     for ($p = $Start; $p -lt $Start + 20; $p++) {
-        if (-not (Get-LoopbackListener $p).Count) { return $p }
+        if (-not @(Get-LoopbackListener $p).Count) { return $p }
     }
     return 0
 }
