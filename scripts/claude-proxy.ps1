@@ -60,6 +60,8 @@ $script:SSH_KEY           = ""        # leave blank when SSH_HOST is a config al
 $script:SSH_PORT          = 22
 $script:HTTP_PORT         = 8080       # local HTTP port -> forwarded to the VM proxy (Claude)
 $script:REMOTE_PROXY_PORT = 8888       # tinyproxy port on the VM (webproxy-manager)
+$script:SSH_SOCKS_MODE    = 'dynamic'  # relay forwards SOCKS to an existing remote listener
+$script:REMOTE_SOCKS_PORT = 0
 $script:SOCKS_PORT        = 1080       # local SOCKS5 port (Chrome / other apps)
 
 # Node catalogue (jp / sg / us ...): downloaded by 'proxy-nodes -refresh' from
@@ -67,6 +69,7 @@ $script:SOCKS_PORT        = 1080       # local SOCKS5 port (Chrome / other apps)
 # per node so several regions can be open at once; node i (0-based, catalogue
 # order) listens on NODE_SOCKS_BASE + i.
 $script:NODES_CACHE       = Join-Path $HOME '.claude-proxy.nodes.json'
+$script:GATEWAYS_FILE     = Join-Path $HOME '.claude-proxy.gateways'
 # A plain ssh alias that is not in the node list can be a node too ('cc --node
 # devbox'). It gets a fixed slot from 100 up, saved here as "alias slot" lines.
 $script:LOCAL_NODES       = Join-Path $HOME '.claude-proxy.local-nodes'
@@ -141,7 +144,7 @@ $script:TERMINAL_NOTIFICATIONS='quiet' # quiet, verbose or off; actionable warni
 $script:TUNNEL_LOG=Join-Path $HOME '.claude-proxy-ssh.log'
 
 # --- personal overrides (~\.claude-proxy.conf.psd1) ---------------------------
-$script:CONF_KEYS = @('SSH_HOST','SSH_USER','SSH_KEY','SSH_PORT','HTTP_PORT','REMOTE_PROXY_PORT',
+$script:CONF_KEYS = @('SSH_HOST','SSH_USER','SSH_KEY','SSH_PORT','HTTP_PORT','REMOTE_PROXY_PORT','SSH_SOCKS_MODE','REMOTE_SOCKS_PORT',
                       'SOCKS_PORT','NODE_SOCKS_BASE','NODE_HTTP_BASE','NODE_PORTS','CHROME_EXE','CHROME_BYPASS','TELEMETRY','NODES_FROM','PROXY_DOMAIN','SYNC_SETTINGS','KILLSWITCH','PLAIN_COMMANDS','PROXY_MODE','BANNER','NO_PROXY_EXTRA','TUNNEL_WATCHDOG','WATCHDOG_INTERVAL','WATCHDOG_IDLE_INTERVAL','WATCHDOG_FAILS','WATCHDOG_NOTICE_AFTER','WATCHDOG_PROBE_TIMEOUT','WATCHDOG_PROGRESS_INTERVAL','WATCHDOG_MAX_BACKOFF','WATCHDOG_STARTUP_GRACE','TUNNEL_LOG','DESKTOP_NOTIFICATIONS','TERMINAL_NOTIFICATIONS')
 $script:CONFIG_DEFAULTS = @{}
 foreach ($configKey in $script:CONF_KEYS) {
@@ -311,6 +314,40 @@ function Get-RecoveryIdentity {
 # record: written once by whoever started it, read as data. Adopts only while
 # the owner is live; otherwise changes nothing.
 function Test-RecoverySharedProxy { return ($script:PROXY_MODE -eq 'shared') }
+function Get-RecoverySocksRoute {
+    param($Record)
+    if ($null -eq $Record) {
+        $Record=@{SSH_HOST=$script:SSH_HOST;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT;HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT}
+        foreach ($key in @('SSH_SOCKS_MODE','REMOTE_SOCKS_PORT')) {
+            $var=Get-Variable -Name $key -Scope Script -ErrorAction SilentlyContinue
+            if ($var) { $Record[$key]=$var.Value }
+        }
+    }
+    $keys=if ($Record -is [Collections.IDictionary]) { $Record.Keys } else { $Record.PSObject.Properties.Name }
+    $mode=if ($keys -contains 'SSH_SOCKS_MODE') { $Record.SSH_SOCKS_MODE } else { 'dynamic' }
+    $port=if ($keys -contains 'REMOTE_SOCKS_PORT') { $Record.REMOTE_SOCKS_PORT } else { 0 }
+    if ($mode -isnot [string]) { throw 'SSH_SOCKS_MODE must be dynamic or relay.' }
+    if ($mode -ceq 'dynamic' -and "$port" -ceq '0') { return @{SSH_SOCKS_MODE='dynamic';REMOTE_SOCKS_PORT=0} }
+    if ($mode -cne 'relay') { throw 'SSH_SOCKS_MODE must be dynamic (REMOTE_SOCKS_PORT=0) or relay.' }
+    if ($Record.SSH_HOST -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_.-]*\z') { throw 'Relay requires a valid SSH host alias.' }
+    foreach ($p in @($Record.REMOTE_PROXY_PORT,$port)) {
+        if (-not (Test-ProxyNodePortValue $p)) { throw 'Relay requires valid remote HTTP and SOCKS ports from 1 to 65535.' }
+    }
+    if ([int]$port -eq [int]$Record.REMOTE_PROXY_PORT) { throw 'Relay HTTP and SOCKS ports must differ.' }
+    if (-not (Test-ProxyNodePortValue $Record.HTTP_PORT) -or -not (Test-ProxyNodePortValue $Record.SOCKS_PORT) -or [int]$Record.HTTP_PORT -eq [int]$Record.SOCKS_PORT) {
+        throw 'Relay requires different valid local HTTP and SOCKS ports.'
+    }
+    return @{SSH_SOCKS_MODE='relay';REMOTE_SOCKS_PORT=[int]$port}
+}
+function Use-RecoveryDescriptor {
+    param($Record,[string[]]$Keys)
+    $route=Get-RecoverySocksRoute $Record
+    foreach ($key in $Keys) {
+        if ($null -ne $Record.$key) { Set-Variable -Scope Script -Name $key -Value $Record.$key }
+    }
+    $script:SSH_SOCKS_MODE=$route.SSH_SOCKS_MODE
+    $script:REMOTE_SOCKS_PORT=$route.REMOTE_SOCKS_PORT
+}
 function Test-RecoverySharedSocks { param([int]$Port)
     $null=& curl.exe -q -sS -o $(if ($env:OS -eq 'Windows_NT') {'NUL'} else {'/dev/null'}) --connect-timeout 2 --max-time 3 '--noproxy=' '--proxy=' --socks5-hostname "127.0.0.1:$Port" https://api.anthropic.com/ 2>$null
     return ($LASTEXITCODE -eq 0)
@@ -321,10 +358,9 @@ function Use-RecoveryRecord {
     # Read-only: never creates the state directory just to look.
     if (-not $Identity) { $Identity=Join-Path (Get-RecoveryRoot) 'main' }
     if (-not (Test-Path -LiteralPath $Identity) -or -not (Test-RecoveryOwner $Identity)) { return $false }
-    try { $rec=[IO.File]::ReadAllText((Join-Path $Identity 'descriptor.json')) | ConvertFrom-Json -ErrorAction Stop } catch { return $false }
-    foreach ($k in @('SSH_HOST','SSH_USER','SSH_PORT','SSH_KEY','HTTP_PORT','SOCKS_PORT','REMOTE_PROXY_PORT')) {
-        if ($null -ne $rec.$k) { Set-Variable -Scope Script -Name $k -Value $rec.$k }
-    }
+    try { $rec=[IO.File]::ReadAllText((Join-Path $Identity 'descriptor.json')) | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw 'Cannot read the running tunnel descriptor. Inspect its recovery state.' }
+    Use-RecoveryDescriptor $rec @('SSH_HOST','SSH_USER','SSH_PORT','SSH_KEY','HTTP_PORT','SOCKS_PORT','REMOTE_PROXY_PORT')
     return $true
 }
 # Live owners in every state directory: this slot, and any left by 2.7, which
@@ -426,12 +462,13 @@ function Start-RecoveryOwner {
 }
 function Start-RecoverySlot {
     param([string]$Slot,[switch]$RequireFreePorts)
+    $null=Get-RecoverySocksRoute
     $dir = Get-RecoveryIdentity -Slot $Slot
     if (Test-RecoveryOwner $dir) {
         if (Test-Path (Join-Path $dir 'stopped')) { throw 'Recovery worker is still stopping; retry after it exits.' }
         return $dir
     }
-    if ($RequireFreePorts) {
+    if ($RequireFreePorts -or $script:SSH_SOCKS_MODE -eq 'relay') {
         foreach ($port in @($script:HTTP_PORT,$script:SOCKS_PORT)) {
             if (Test-Port $port) {throw "Port $port is already in use. Close the app using it and try again."}
         }
@@ -543,10 +580,20 @@ function Get-RecoverySshHint {
         default { return "ssh to $Server exited without a known reason - see $($script:TUNNEL_LOG)" }
     }
 }
+function Get-RecoverySshForwards { param($Context)
+    $route=Get-RecoverySocksRoute $Context
+    if (-not $Context) { $Context=@{HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT} }
+    if ($route.SSH_SOCKS_MODE -eq 'relay') {
+        $alias=if ($Context.SSH_HOST) { $Context.SSH_HOST } else { $script:SSH_HOST }
+        if (-not (Test-SshAlias $alias)) { throw "Relay SSH alias '$alias' is missing from ~/.ssh/config." }
+        return @('-L',"127.0.0.1:$($Context.HTTP_PORT):127.0.0.1:$($Context.REMOTE_PROXY_PORT)",'-L',"127.0.0.1:$($Context.SOCKS_PORT):127.0.0.1:$($route.REMOTE_SOCKS_PORT)")
+    }
+    return @('-L',"$($Context.HTTP_PORT):127.0.0.1:$($Context.REMOTE_PROXY_PORT)",'-D',"$($Context.SOCKS_PORT)")
+}
 function Start-RecoverySsh {
     param([string]$ErrFile=$script:TUNNEL_LOG)
     $dest = if ($script:SSH_USER) { "$($script:SSH_USER)@$($script:SSH_HOST)" } else { $script:SSH_HOST }
-    $a = @('-N','-C','-L',"$($script:HTTP_PORT):127.0.0.1:$($script:REMOTE_PROXY_PORT)",'-D',"$($script:SOCKS_PORT)",'-o','BatchMode=yes','-o','ConnectTimeout=15','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3','-o','ExitOnForwardFailure=yes','-o','StrictHostKeyChecking=accept-new')
+    $a = @('-N','-C') + @(Get-RecoverySshForwards) + @('-o','BatchMode=yes','-o','ConnectTimeout=15','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3','-o','ExitOnForwardFailure=yes','-o','StrictHostKeyChecking=accept-new')
     if ($script:SSH_KEY) { $a += @('-i',('"'+$script:SSH_KEY+'"'),'-p',"$($script:SSH_PORT)") }
     $a += $dest
     $launch = @{FilePath='ssh';ArgumentList=$a;PassThru=$true;RedirectStandardError=$ErrFile}
@@ -564,7 +611,7 @@ function Invoke-RecoveryWorker {
     $classified=$true; $lastClass=''; $errFile=Join-Path $dir 'ssh.err'; $conflictSeen=''
     try {
         $cfg = [IO.File]::ReadAllText($DescriptorPath) | ConvertFrom-Json
-        foreach ($k in $script:CONF_KEYS) { if ($null -ne $cfg.$k) { Set-Variable -Scope Script -Name $k -Value $cfg.$k } }
+        Use-RecoveryDescriptor $cfg $script:CONF_KEYS
         $grace=if ($null -ne $script:WATCHDOG_STARTUP_GRACE) {$script:WATCHDOG_STARTUP_GRACE} else {20}
         $desktop=New-RecoveryDesktopContext -Identity $dir
         Write-RecoveryStatus $dir desktop (Get-RecoveryDesktopStatus $desktop)
@@ -1504,7 +1551,7 @@ function Get-RecoveryPanelRoutes {
         if ($bySlot.ContainsKey($slot)) {continue}
         if ($slot -ne 'main') {
             $name=$slot.Substring(5)
-            $node=$catalogue | Where-Object {$_.Name -eq $name -or $_.Alias -eq $name} | Select-Object -First 1
+            $node=$catalogue | Where-Object {$_.Name -eq $name -or (-not $_.Gateway -and $_.Alias -eq $name)} | Select-Object -First 1
             if ($node) {
                 if ($node.Name -ne $name -or -not (Test-NodeProvisioned $node.Host)) {continue}
             } elseif (-not (Test-SshAlias $name)) {continue}
@@ -1551,9 +1598,7 @@ function Invoke-RecoveryPanelAction {
             # and SSH settings the running worker was using.
             $descriptor=Get-RecoveryStatus $dir descriptor
             if (-not $descriptor.HTTP_PORT -or -not $descriptor.SOCKS_PORT) {throw 'Could not read the running connection settings.'}
-            foreach ($key in $script:CONF_KEYS) {
-                if ($null -ne $descriptor.$key) {Set-Variable -Name $key -Value $descriptor.$key -Scope Script}
-            }
+            Use-RecoveryDescriptor $descriptor $script:CONF_KEYS
             Assert-ProxyRestartPorts @{Slot=$Slot;HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT}
             $ssh=Get-RecoveryStatus $dir sshpid
             $ownedSsh=0
@@ -2361,11 +2406,26 @@ function proxy-test {
     } finally {if ($context) {Stop-RecoveryDesktopContext $context}}
 }
 
+function Test-RelaySshProcess { param([int]$ProcessId)
+    if ($script:SSH_SOCKS_MODE -ne 'relay') { return $true }
+    try { $line=(Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop).CommandLine }
+    catch { return $false }
+    if (-not $line -or $line -cmatch '(?:^|\s)-D' -or [regex]::Matches($line,'(?:^|\s)-L\s+').Count -ne 2) { return $false }
+    $forward=@(Get-RecoverySshForwards)
+    foreach ($target in @($forward[1],$forward[3])) {
+        if ($line -cnotmatch ('(?:^|\s)-L\s+"?'+[regex]::Escape($target)+'"?(?=\s|$)')) { return $false }
+    }
+    $dest=if ($script:SSH_USER) { "$($script:SSH_USER)@$($script:SSH_HOST)" } else { $script:SSH_HOST }
+    return ($line -match ('\s"?'+[regex]::Escape($dest)+'"?\s*$'))
+}
 function Get-TunnelHealth {
     $socksPids = @((Get-NetTCPConnection -LocalPort $script:SOCKS_PORT -State Listen -ErrorAction SilentlyContinue).OwningProcess | Select-Object -Unique)
     if ($socksPids.Count -eq 1) {
         $owner = Get-Process -Id $socksPids[0] -ErrorAction SilentlyContinue
         if ($owner -and $owner.ProcessName -match '^ssh') {
+            if (-not (Test-RelaySshProcess $socksPids[0])) {
+                return @{ Status='foreign'; OwnerPid=$socksPids[0]; OwnerName=$owner.ProcessName }
+            }
             $ports = @((Get-NetTCPConnection -OwningProcess $socksPids[0] -State Listen -ErrorAction SilentlyContinue).LocalPort |
                        Where-Object { $_ -ne $script:SOCKS_PORT } | Select-Object -Unique)
             if ($ports.Count -eq 1) {
@@ -2383,7 +2443,7 @@ function Get-TunnelHealth {
     if (-not $httpPids) { return @{ Status = 'down' } }
     $owner = Get-Process -Id $httpPids[0] -ErrorAction SilentlyContinue
     $name  = if ($owner) { $owner.ProcessName } else { 'unknown' }
-    if ($name -match '^ssh') {
+    if ($name -match '^ssh' -and (Test-RelaySshProcess $httpPids[0])) {
         return @{ Status = 'stale'; OwnerPid = $httpPids[0]; OwnerName = $name }
     }
     return @{ Status = 'foreign'; OwnerPid = $httpPids[0]; OwnerName = $name }
@@ -2685,9 +2745,9 @@ function Set-PlainCommands {
 # The catalogue as objects: Idx Name Alias Host User SshPort ProxyPort Region Note HostKey
 # Idx is the node's 'slot' (its Chrome-tunnel port offset), or its position when
 # the catalogue has no slots.
-function Get-ProxyNodes {
-    if (-not (Test-Path $script:NODES_CACHE)) { return @() }
-    try { $cat = Get-Content $script:NODES_CACHE -Raw | ConvertFrom-Json } catch { return @() }
+function Get-ProxyCatalogueNodes { param([string]$Path=$script:NODES_CACHE)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return @() }
+    try { $cat = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json } catch { return @() }
     $out = @(); $i = 0
     foreach ($n in @($cat.nodes)) {
         $out += [pscustomobject]@{
@@ -2699,6 +2759,94 @@ function Get-ProxyNodes {
         $i++
     }
     return $out
+}
+
+# The optional registry contains references to existing SSH aliases. Its routes
+# have independent names and slots, even when several use the same SSH server.
+function New-ProxyGatewayRecord {
+    param([string[]]$Fields,[object[]]$Catalogue,[object[]]$Existing,[string]$Source)
+    if ($Fields.Count -ne 4) { throw "Invalid gateway at ${Source}: expected four tab-separated fields." }
+    $name,$alias,$http,$socks=$Fields
+    foreach ($value in @($name,$alias)) {
+        if ($value -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_.-]*\z') { throw "Invalid gateway name or SSH alias at $Source." }
+    }
+    if (-not (Test-ProxyNodePortValue $http) -or -not (Test-ProxyNodePortValue $socks) -or $http -eq $socks) {
+        throw "Invalid gateway ports at ${Source}: use two distinct ports from 1 to 65535."
+    }
+    if ($name -eq 'main' -or $name -eq $alias -or (Test-SshAlias $name) -or @($Catalogue | Where-Object { $_.Name -eq $name -or $_.Alias -eq $name }).Count) {
+        throw "Gateway name '$name' at $Source conflicts with main, a node, or an SSH alias."
+    }
+    foreach ($row in $Existing) {
+        if ($row.Name -eq $name -or ($row.Alias -eq $alias -and $row.ProxyPort -eq $http -and $row.RemoteSocksPort -eq $socks)) {
+            throw "Duplicate gateway name or route at $Source."
+        }
+    }
+    return [pscustomobject]@{Name=$name;Alias=$alias;Host=$alias;User='';SshPort=22;Idx=-1;Region='';Note='';HostKey=''
+        Gateway=$true;SocksMode='relay';ProxyPort=[int]$http;RemoteSocksPort=[int]$socks}
+}
+function Get-ProxyGatewayRecords { param([object[]]$Catalogue)
+    if (-not $script:GATEWAYS_FILE -or -not [IO.File]::Exists($script:GATEWAYS_FILE)) { return }
+    $records=@(); $number=0
+    foreach ($line in [IO.File]::ReadAllLines($script:GATEWAYS_FILE,[Text.UTF8Encoding]::new($false,$true))) {
+        $number++
+        if (-not $line.Trim() -or $line.TrimStart().StartsWith('#')) { continue }
+        $records+=New-ProxyGatewayRecord ($line -split "`t") $Catalogue $records "$($script:GATEWAYS_FILE) line $number"
+    }
+    return $records
+}
+function Get-ProxyNodes {
+    $catalogue=@(Get-ProxyCatalogueNodes)
+    $gateways=@(Get-ProxyGatewayRecords $catalogue)
+    foreach ($row in $gateways) { $row.Idx=Get-NodeLocalSlot $row.Name }
+    return ($catalogue+$gateways)
+}
+function Invoke-ProxyGatewayCommand {
+    param([string[]]$Arguments)
+    if (-not (Test-RecoveryOperation)) {
+        Invoke-RecoveryOperation -Operation 'Invoke-ProxyGatewayCommand' -Parameters $PSBoundParameters
+        return
+    }
+    $catalogue=@(Get-ProxyCatalogueNodes)
+    $rows=@(Get-ProxyGatewayRecords $catalogue)
+    $action=$Arguments[0]; $name=$Arguments[1]
+    if ($action -eq 'list' -and $Arguments.Count -eq 1) {
+        foreach ($row in $rows) { "$($row.Name)`t$($row.Alias)`t$($row.ProxyPort)`t$($row.RemoteSocksPort)" }
+        return
+    }
+    if ($action -eq 'add' -and $Arguments.Count -eq 5) {
+        $new=New-ProxyGatewayRecord $Arguments[1..4] $catalogue $rows 'gateway add'
+        if (-not (Test-SshAlias $new.Alias)) { throw "Gateway SSH alias '$($new.Alias)' must already exist in ~/.ssh/config." }
+        $new.Idx=Get-NodeLocalSlot $new.Name -Preview
+        $saved=Get-ProxySavedConfig
+        Assert-ProxyNodePorts $saved -AdditionalNode $new
+        $null=Get-NodeLocalSlot $new.Name
+        $rows+=$new
+    } elseif ($action -eq 'remove' -and $Arguments.Count -eq 2) {
+        $row=$rows | Where-Object Name -eq $name | Select-Object -First 1
+        if (-not $row) { throw "Unknown gateway '$name'. Run proxy-nodes gateway list." }
+        $saved=Get-ProxySavedConfig -SkipPortValidation
+        $main=Join-Path (Get-RecoveryRoot) main
+        $settings=@($saved)
+        if (Test-RecoveryOwner $main) { $settings+=Get-RecoveryStatus $main descriptor }
+        foreach ($cfg in $settings) {
+            if ($cfg.SSH_SOCKS_MODE -eq 'relay' -and $cfg.SSH_HOST -eq $row.Alias -and $cfg.REMOTE_PROXY_PORT -eq $row.ProxyPort -and $cfg.REMOTE_SOCKS_PORT -eq $row.RemoteSocksPort) {
+                throw "Gateway '$name' is the default route. Switch the default first."
+            }
+        }
+        if (Test-RecoveryOwner (Join-Path (Get-RecoveryRoot) "node-$name")) { throw "Gateway '$name' is active. Stop it before removal." }
+        $rows=@($rows | Where-Object Name -ne $name)
+    } else { throw 'Usage: proxy-nodes gateway add NAME SSH_ALIAS HTTP_PORT SOCKS_PORT | list | remove NAME' }
+    $lines=@('# claude-proxy gateways v1')+@(foreach ($row in $rows) { "$($row.Name)`t$($row.Alias)`t$($row.ProxyPort)`t$($row.RemoteSocksPort)" })
+    $tmp="$($script:GATEWAYS_FILE).$([guid]::NewGuid()).tmp"
+    try {
+        [IO.File]::WriteAllLines($tmp,[string[]]$lines,[Text.UTF8Encoding]::new($false))
+        if ([IO.File]::Exists($script:GATEWAYS_FILE)) { [IO.File]::Replace($tmp,$script:GATEWAYS_FILE,"$tmp.bak") }
+        else { [IO.File]::Move($tmp,$script:GATEWAYS_FILE) }
+    } finally { [IO.File]::Delete($tmp); [IO.File]::Delete("$tmp.bak") }
+    if ($action -eq 'add') {
+        Write-Host "[OK] Gateway '$($new.Name)' registered: ssh alias $($new.Alias), server ports HTTP $($new.ProxyPort) / SOCKS $($new.RemoteSocksPort)." -ForegroundColor Green
+        Write-Host "     Connect it: tunnel-start $($new.Name)      Use it: cc --node $($new.Name) (or cx --node $($new.Name))      Make it the default: proxy-nodes use $($new.Name)"
+    } else { Write-Host "[OK] Gateway '$name' removed from $($script:GATEWAYS_FILE)." -ForegroundColor Green }
 }
 
 # --- catalogue from DNS (PROXY_DOMAIN) -------------------------------------------
@@ -2833,7 +2981,7 @@ function Get-NodesCatalogue { param([string]$OutFile, [switch]$NoFallback)
         if (Get-NodesViaSsh $script:NODES_FROM $OutFile) { return $true }
         if ($NoFallback) { return $false }
         # The chosen VM is down / moved: ask the other VMs we already know.
-        foreach ($n in Get-ProxyNodes) {
+        foreach ($n in Get-ProxyCatalogueNodes) {
             if (-not $n.Alias -or $n.Alias -eq $script:NODES_FROM -or -not (Test-SshAlias $n.Alias)) { continue }
             if (Get-NodesViaSsh $n.Alias $OutFile) {
                 Write-Host "[Info] $($script:NODES_FROM) didn't answer - took the list from $($n.Alias) instead (your setting is unchanged; 'proxy-nodes -from $($n.Alias)' switches for good)" -ForegroundColor Yellow
@@ -2864,12 +3012,18 @@ function Get-NodesCatalogue { param([string]$OutFile, [switch]$NoFallback)
 # Node object for a NAME or ALIAS ($null if unknown).
 function Find-ProxyNode { param([string]$Want)
     if (-not $Want) { return $null }
-    foreach ($n in Get-ProxyNodes) { if ($n.Name -eq $Want -or $n.Alias -eq $Want) { return $n } }
+    foreach ($n in Get-ProxyNodes) { if ($n.Name -eq $Want -or (-not $n.Gateway -and $n.Alias -eq $Want)) { return $n } }
     return $null
 }
 
 # Name of the node cc/cx currently use ('' when SSH_HOST isn't in the catalogue).
 function Get-ActiveNodeName {
+    if ($script:SSH_SOCKS_MODE -eq 'relay') {
+        foreach ($row in Get-ProxyNodes) {
+            if ($row.Gateway -and $row.Alias -eq $script:SSH_HOST -and $row.ProxyPort -eq $script:REMOTE_PROXY_PORT -and $row.RemoteSocksPort -eq $script:REMOTE_SOCKS_PORT) { return $row.Name }
+        }
+        return ''
+    }
     $n = Find-ProxyNode $script:SSH_HOST
     if ($n) { return $n.Name } else { return '' }
 }
@@ -2881,7 +3035,7 @@ function Get-NodeSocksPort { param([int]$Idx) return ($script:NODE_SOCKS_BASE + 
 
 # The fixed slot of a plain ssh alias (not in the node list): the saved one, or
 # the lowest free slot from 100 up, saved. Slots below 100 belong to the node list.
-function Get-NodeLocalSlot { param([string]$Alias)
+function Get-NodeLocalSlot { param([string]$Alias,[switch]$Preview)
     $used = @{}
     foreach ($line in @(Get-Content -LiteralPath $script:LOCAL_NODES -ErrorAction SilentlyContinue)) {
         $a, $n = "$line".Trim() -split '\s+', 2
@@ -2889,10 +3043,13 @@ function Get-NodeLocalSlot { param([string]$Alias)
         if ($a -eq $Alias) { return [int]$n }
         $used[[int]$n] = $true
     }
-    foreach ($node in Get-ProxyNodes) { $used[[int]$node.Idx] = $true }
+    if (-not (Test-RecoveryOperation)) {
+        return (Invoke-RecoveryOperation -Operation 'Get-NodeLocalSlot' -Parameters $PSBoundParameters)
+    }
+    foreach ($node in Get-ProxyCatalogueNodes) { $used[[int]$node.Idx] = $true }
     $slot = 100
     while ($used.ContainsKey($slot)) { $slot++ }
-    Add-Content -LiteralPath $script:LOCAL_NODES -Value "$Alias $slot" -Encoding ascii
+    if (-not $Preview) { Add-Content -LiteralPath $script:LOCAL_NODES -Value "$Alias $slot" -Encoding ascii }
     return $slot
 }
 
@@ -2919,15 +3076,16 @@ function Get-NodeContext { param([string]$Name,[hashtable]$Settings)
     $slot=Get-NodeSlot $Name
     if (-not $slot) { return $null }
     if ($slot -eq 'main') {
-        return @{Name=$Name;Slot='main';SSH_HOST=$script:SSH_HOST;SSH_USER=$script:SSH_USER;SSH_KEY=$script:SSH_KEY;SSH_PORT=$script:SSH_PORT
-            HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT}
+        return (@{Name=$Name;Slot='main';SSH_HOST=$script:SSH_HOST;SSH_USER=$script:SSH_USER;SSH_KEY=$script:SSH_KEY;SSH_PORT=$script:SSH_PORT
+            HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT} + (Get-RecoverySocksRoute))
     }
     $identity=Join-Path (Get-RecoveryRoot) $slot
     if (-not $Settings -and -not (Test-RecoverySharedProxy) -and (Test-RecoveryOwner $identity)) {
         $record=Get-RecoveryStatus $identity descriptor
+        $route=Get-RecoverySocksRoute $record
         if ($record.HTTP_PORT -and $record.SOCKS_PORT) {
-            return @{Name=($slot -replace '^node-','');Slot=$slot;SSH_HOST=$record.SSH_HOST;SSH_USER=$record.SSH_USER;SSH_KEY=$record.SSH_KEY;SSH_PORT=$record.SSH_PORT
-                HTTP_PORT=$record.HTTP_PORT;SOCKS_PORT=$record.SOCKS_PORT;REMOTE_PROXY_PORT=$record.REMOTE_PROXY_PORT}
+            return (@{Name=($slot -replace '^node-','');Slot=$slot;SSH_HOST=$record.SSH_HOST;SSH_USER=$record.SSH_USER;SSH_KEY=$record.SSH_KEY;SSH_PORT=$record.SSH_PORT
+                HTTP_PORT=$record.HTTP_PORT;SOCKS_PORT=$record.SOCKS_PORT;REMOTE_PROXY_PORT=$record.REMOTE_PROXY_PORT} + $route)
         }
     }
     $n = Find-ProxyNode $Name
@@ -2936,6 +3094,7 @@ function Get-NodeContext { param([string]$Name,[hashtable]$Settings)
         # its VM is assumed to run tinyproxy on the same port as the default node.
         if (-not (Test-SshAlias $Name)) { return $null }
         $remote=if ($Settings) { $Settings.REMOTE_PROXY_PORT } else { $script:REMOTE_PROXY_PORT }
+        if ($(if ($Settings) { $Settings.SSH_SOCKS_MODE } else { $script:SSH_SOCKS_MODE }) -eq 'relay') { $remote=8888 }
         $n = [pscustomobject]@{ Name=$Name; Alias=$Name; Idx=(Get-NodeLocalSlot $Name); SshPort=22; ProxyPort=$remote }
     }
     $portSettings=if ($Settings) { $Settings } else { @{NODE_PORTS=$script:NODE_PORTS;NODE_HTTP_BASE=$script:NODE_HTTP_BASE;NODE_SOCKS_BASE=$script:NODE_SOCKS_BASE} }
@@ -2951,26 +3110,31 @@ function Get-NodeContext { param([string]$Name,[hashtable]$Settings)
         return $null
     }
     return @{ Name=$n.Name; Slot="node-$($n.Name)"; SSH_HOST=$n.Alias; SSH_USER=''; SSH_KEY=''; SSH_PORT=$n.SshPort
-              HTTP_PORT=$http; SOCKS_PORT=$socks; REMOTE_PROXY_PORT=$n.ProxyPort }
+              HTTP_PORT=$http; SOCKS_PORT=$socks; REMOTE_PROXY_PORT=$n.ProxyPort
+              SSH_SOCKS_MODE=$(if ($n.Gateway) {'relay'} else {'dynamic'}); REMOTE_SOCKS_PORT=[int]$n.RemoteSocksPort }
 }
 
 # Run a script block with this window's tunnel settings pointed at a node, then
 # put them back - the owner started inside writes the node's descriptor.
 function Use-NodeContext { param([hashtable]$Context, [scriptblock]$Block)
-    $keys = @('SSH_HOST','SSH_USER','SSH_KEY','SSH_PORT','HTTP_PORT','SOCKS_PORT','REMOTE_PROXY_PORT')
+    $keys = @('SSH_HOST','SSH_USER','SSH_KEY','SSH_PORT','HTTP_PORT','SOCKS_PORT','REMOTE_PROXY_PORT','SSH_SOCKS_MODE','REMOTE_SOCKS_PORT')
     $saved = @{}
-    foreach ($k in $keys) { $saved[$k] = Get-Variable -Name $k -Scope Script -ValueOnly }
+    foreach ($k in $keys) { $saved[$k] = Get-Variable -Name $k -Scope Script -ValueOnly -ErrorAction SilentlyContinue }
     try {
-        foreach ($k in $keys) { Set-Variable -Name $k -Scope Script -Value $Context[$k] }
+        Use-RecoveryDescriptor $Context $keys
         & $Block
     } finally {
-        foreach ($k in $keys) { Set-Variable -Name $k -Scope Script -Value $saved[$k] }
+        foreach ($k in $keys) {
+            if ($null -ne $saved[$k]) { Set-Variable -Name $k -Scope Script -Value $saved[$k] }
+            else { Remove-Variable -Name $k -Scope Script -ErrorAction SilentlyContinue }
+        }
     }
 }
 
 function Test-SshAlias { param([string]$Alias)
     $cfg = Join-Path $HOME '.ssh\config'
-    return ((Test-Path $cfg) -and (Select-String -Path $cfg -Pattern "^Host\s+$([regex]::Escape($Alias))(\s|$)" -Quiet))
+    $pattern='^\s*Host\s+(?:[^#\s]+\s+)*?"?'+[regex]::Escape($Alias)+'"?(?=\s|#|$)'
+    return ((Test-Path $cfg) -and (Select-String -LiteralPath $cfg -Pattern $pattern -Quiet))
 }
 
 # A field (IdentityFile, User, ...) of an ~\.ssh\config alias ('' if none) - new
@@ -3040,6 +3204,10 @@ function Add-KnownHost { param([string]$NodeHost, [int]$Port, [string]$HostKey)
 # Make sure a catalogue node has an ssh alias (creates it from the catalogue if
 # missing, reusing the active alias's key). $false when the node has no host yet.
 function Confirm-NodeAlias { param($Node)
+    if ($Node.Gateway) {
+        if (Test-SshAlias $Node.Alias) { return $true }
+        throw "Gateway SSH alias '$($Node.Alias)' is missing from ~/.ssh/config."
+    }
     if (-not (Test-NodeField alias $Node.Alias)) {
         Write-Host "[Err] Node '$($Node.Name)' has an invalid ssh alias in the node list - ask your admin." -ForegroundColor Red
         return $false
@@ -3080,7 +3248,8 @@ function Write-NodeStatusLines {
             $rec = Get-RecoveryStatus $d.FullName descriptor
             $owned += $rec.SOCKS_PORT
             $name = $d.Name.Substring(5)
-            Write-Host "[ON]  $name  $($rec.SSH_HOST)  HTTP 127.0.0.1:$($rec.HTTP_PORT)  SOCKS 127.0.0.1:$($rec.SOCKS_PORT)  sessions: $(Get-RecoverySessionCount $d.FullName)  (tunnel-stop -node $name stops it)" -ForegroundColor Green
+            $relay=if ($rec.SSH_SOCKS_MODE -eq 'relay') { "  relay HTTP $($rec.REMOTE_PROXY_PORT) / SOCKS $($rec.REMOTE_SOCKS_PORT)" }
+            Write-Host "[ON]  $name  $($rec.SSH_HOST)  HTTP 127.0.0.1:$($rec.HTTP_PORT)  SOCKS 127.0.0.1:$($rec.SOCKS_PORT)$relay  sessions: $(Get-RecoverySessionCount $d.FullName)  (tunnel-stop -node $name stops it)" -ForegroundColor Green
             $why = (Get-RecoveryStatus $d.FullName ssh).class
             if ($why) { Write-Host "[!!]    last ssh error: $(Get-RecoverySshHint $why $rec.SSH_HOST)" -ForegroundColor Yellow }
         }
@@ -3094,7 +3263,7 @@ function Write-NodeStatusLines {
 # Running per-node tunnels: objects {Name, Port, Pid}
 function Get-NodeTunnels {
     $out = @()
-    foreach ($n in Get-ProxyNodes) {
+    foreach ($n in Get-ProxyCatalogueNodes) {
         $port = Get-NodeSocksPort $n.Idx
         foreach ($p in @((Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue).OwningProcess | Select-Object -Unique)) {
             if ((Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName -match '^ssh') {
@@ -3121,6 +3290,10 @@ function proxy-nodes {
     # / --force / --from=<vm> work too. -From / -Domain are read from $args on purpose:
     # as declared [string] parameters, PowerShell would bind '--domain' positionally.
     param([switch]$refresh, [switch]$force)
+    if ("$(@($args)[0])" -eq 'gateway') {
+        Invoke-ProxyGatewayCommand -Arguments @($args | Select-Object -Skip 1)
+        return
+    }
     if ("$(@($args)[0])" -eq 'use') {   # proxy-nodes use sg [-force]: make sg the default
         $rest=@($args | Select-Object -Skip 1)
         $useForce=$Force -or [bool](@($rest) -match '^-{1,2}(f|force)$')
@@ -3156,7 +3329,11 @@ function proxy-nodes {
     }
     if ($setSrc) { $Refresh = $true }
     if ($Refresh) {
-        $tmp = Join-Path ([System.IO.Path]::GetTempPath()) 'claude-proxy.nodes.json.new'
+        if (-not (Test-RecoveryOperation)) {
+            Invoke-RecoveryOperation -Operation 'proxy-nodes' -Parameters $PSBoundParameters -ExtraArguments $args
+            return
+        }
+        $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("claude-proxy.nodes.$([guid]::NewGuid()).json")
         $prevDomain = $script:PROXY_DOMAIN; $prevFrom = $script:NODES_FROM; $prevDesc = Get-NodesSourceDesc
         # One source at a time: setting one clears the other.
         if ($setSrc -eq 'domain') { $script:PROXY_DOMAIN = $newVal; $script:NODES_FROM = '' }
@@ -3178,6 +3355,12 @@ function proxy-nodes {
             }
             return
         }
+        try { $null=Get-ProxyGatewayRecords @(Get-ProxyCatalogueNodes $tmp) }
+        catch {
+            [IO.File]::Delete($tmp)
+            $script:PROXY_DOMAIN=$prevDomain; $script:NODES_FROM=$prevFrom
+            throw
+        }
         if ($setSrc) {
             Save-ProxyConfigValues @{NODES_FROM=$script:NODES_FROM;PROXY_DOMAIN=$script:PROXY_DOMAIN} -NoApply
             Write-Host "[OK] Node list now comes from $(Get-NodesSourceDesc) (saved to $($script:PROXY_CONF))" -ForegroundColor Green
@@ -3185,7 +3368,7 @@ function proxy-nodes {
         Move-Item $tmp $script:NODES_CACHE -Force
         Write-Host "[OK] Catalogue saved: $($script:NODES_CACHE)" -ForegroundColor Green
         # Create the ssh aliases the catalogue promises (never touches existing ones).
-        foreach ($n in Get-ProxyNodes) {
+        foreach ($n in Get-ProxyCatalogueNodes) {
             if (Test-SshAlias $n.Alias) {
                 Confirm-NodeAlias $n | Out-Null   # pins the host key if given
                 # Existing aliases are never rewritten - but say so when they point elsewhere.
@@ -3202,7 +3385,7 @@ function proxy-nodes {
     $nodes = @(Get-ProxyNodes)
     $curHost = Get-SshField $script:SSH_HOST 'HostName'
     $current = "$($script:SSH_HOST)$(if ($curHost) { " -> $curHost" })"
-    if (-not (Test-Path $script:NODES_CACHE)) {
+    if (-not (Test-Path $script:NODES_CACHE) -and -not $nodes.Count) {
         Write-Host ""
         Write-Host "[Info] No node list yet - get it from one of your VMs: proxy-nodes -from $($script:SSH_HOST)" -ForegroundColor Yellow
         Write-Host "       Current server: $current"
@@ -3224,7 +3407,7 @@ function proxy-nodes {
         return
     }
     $updated = ''; $source = ''
-    try { $cat = Get-Content $script:NODES_CACHE -Raw | ConvertFrom-Json; $updated = "$($cat.updated)"; $source = "$($cat.source)" } catch {}
+    try { $cat = Get-Content $script:NODES_CACHE -Raw -ErrorAction Stop | ConvertFrom-Json; $updated = "$($cat.updated)"; $source = "$($cat.source)" } catch {}
     $from = if ($source) { $source } else { "the guide's nodes.json" }
     if ($updated) { $from += ", updated $updated" }
     Write-Host ""
@@ -3240,9 +3423,10 @@ function proxy-nodes {
     $health  = Get-TunnelHealth
     $running = @(Get-NodeTunnels)
     $foundActive = $false
+    $activeName=Get-ActiveNodeName
     foreach ($n in ($nodes | Sort-Object Region, Idx)) {
         $mark = ' '; $where = ''
-        if ($n.Alias -eq $script:SSH_HOST) {
+        if ($n.Name -eq $activeName) {
             $mark = '*'; $foundActive = $true
             $hp = if ($health.HttpPort) { $health.HttpPort } else { $script:HTTP_PORT }
             $where = if ($health.Status -eq 'ok') { "ACTIVE - cc/cx tunnel UP (127.0.0.1:$hp / :$($script:SOCKS_PORT))" } else { "ACTIVE - tunnel down ('cc' starts it)" }
@@ -3252,7 +3436,11 @@ function proxy-nodes {
         }
         if (Test-NodeProvisioned $n.Host) {
             $target = if ($n.User) { "$($n.User)@$($n.Host)" } else { $n.Host }
-            if (-not (Test-SshAlias $n.Alias)) { $where = "$(if ($where) { "$where; " })no ssh alias yet ('proxy-nodes -refresh' creates it)" }
+            if ($n.Gateway) { $target="$($n.Alias) relay $($n.ProxyPort)/$($n.RemoteSocksPort)" }
+            if (-not (Test-SshAlias $n.Alias)) {
+                $hint=if ($n.Gateway) { 'restore the existing SSH alias' } else { "'proxy-nodes -refresh' creates it" }
+                $where = "$(if ($where) { "$where; " })no ssh alias ($hint)"
+            }
         } elseif ($aliasHost = Get-SshField $n.Alias 'HostName') {
             $target = "$aliasHost (your alias)"     # no address in the list, but your ~/.ssh/config has one
         } else { $target = '<not provisioned>' }
@@ -3266,6 +3454,7 @@ function proxy-nodes {
     Write-Host "  chrome-proxy <name> -profile <p>   another Chrome profile through the same node ('chrome-proxy -list' lists them)" -ForegroundColor DarkGray
     Write-Host "  proxy-nodes -refresh               reload the list and create any missing ssh aliases" -ForegroundColor DarkGray
     Write-Host "  proxy-nodes -from <vm>             take the list (privately, over SSH) from another VM from now on" -ForegroundColor DarkGray
+    Write-Host "  proxy-nodes gateway list           your gateways ('gateway add NAME SSH_ALIAS HTTP_PORT SOCKS_PORT', 'gateway remove NAME')" -ForegroundColor DarkGray
     Write-Host ""
 }
 
@@ -3296,14 +3485,19 @@ function Set-ProxyDefaultNode {
         Write-Host "[Err] Unknown node '$Name'. 'proxy-nodes' lists them ('proxy-nodes -refresh' fetches the latest)." -ForegroundColor Red
         return $false
     }
-    if ($alias -eq $script:SSH_HOST) {
+    $mode=if ($n.Gateway) { 'relay' } else { 'dynamic' }
+    $remoteSocks=[int]$n.RemoteSocksPort
+    if (-not $pport -and $script:SSH_SOCKS_MODE -eq 'relay') { $pport=8888 }
+    $currentRoute=Get-RecoverySocksRoute
+    if ($alias -eq $script:SSH_HOST -and $mode -eq $currentRoute.SSH_SOCKS_MODE -and
+        ($mode -eq 'dynamic' -or ($pport -eq $script:REMOTE_PROXY_PORT -and $remoteSocks -eq $script:REMOTE_SOCKS_PORT))) {
         Write-Host "[OK] '$label' is already the active node ($alias)" -ForegroundColor Green
         return $true
     }
     # Sessions on the default tunnel would move to the new node without notice.
-    $n = Get-RecoverySessionCount (Join-Path (Get-RecoveryRoot) 'main')
-    if ($n -gt 0 -and -not $Force) {
-        Write-Host "[Node] $n session(s) use the default node ($($script:SSH_HOST)). They would move to $label." -ForegroundColor Yellow
+    $sessions = Get-RecoverySessionCount (Join-Path (Get-RecoveryRoot) 'main')
+    if ($sessions -gt 0 -and -not $Force) {
+        Write-Host "[Node] $sessions session(s) use the default node ($($script:SSH_HOST)). They would move to $label." -ForegroundColor Yellow
         Write-Host "       For this window only: cc --node $label   (or cx --node $label)" -ForegroundColor Yellow
         Write-Host "       Move them anyway:       proxy-nodes use $label -force" -ForegroundColor Yellow
         return $false
@@ -3317,18 +3511,20 @@ function Set-ProxyDefaultNode {
         Write-Host "[Node] Switching the cc/cx tunnel to $label ($alias)..." -ForegroundColor Cyan
         if (-not (tunnel-stop)) { return $false }
     }
-    $script:SSH_HOST = $alias
-    if ($pport) { $script:REMOTE_PROXY_PORT = $pport }
-    $values=@{SSH_HOST=$script:SSH_HOST}
-    if ($pport) { $values.REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT }
+    $values=@{SSH_HOST=$alias;SSH_SOCKS_MODE=$mode;REMOTE_SOCKS_PORT=$remoteSocks}
+    if ($n.Gateway) { $values.SSH_USER=''; $values.SSH_KEY=''; $values.SSH_PORT=22 }
+    if ($pport) { $values.REMOTE_PROXY_PORT=$pport }
     Save-ProxyConfigValues $values -NoApply
+    foreach ($key in $values.Keys) { Set-Variable -Scope Script -Name $key -Value $values[$key] }
     $script:HTTP_PORT=$stableHttp; $script:SOCKS_PORT=$stableSocks
     Write-Host "[OK] Active node: $label ($alias) - saved to $($script:PROXY_CONF)" -ForegroundColor Green
     if ($wasUp) {
         tunnel-start
         if ((Get-TunnelHealth).Status -ne 'ok') { return $false }
         $null=Use-RecoveryRecord
-        if ($script:SSH_HOST -ne $alias) { throw 'Default-node switch did not establish the requested server. Run proxy-status.' }
+        if ($script:SSH_HOST -ne $alias -or $script:SSH_SOCKS_MODE -ne $mode -or ($mode -eq 'relay' -and (Get-ActiveNodeName) -ne $label)) {
+            throw 'Default-node switch did not establish the requested route. Run proxy-status.'
+        }
         if ($envOn) { proxy-on }
     }
     Write-Host "[Info] Other open windows keep the old node until they run:  . '$($script:PROFILE_PATH)'" -ForegroundColor DarkGray
@@ -3340,6 +3536,25 @@ function Set-ProxyDefaultNode {
 # ============================================================
 
 # tunnel-start -node for a node that is not the default: its own owner and ports.
+# A gateway's local ports must be held by the ssh that forwards to this route's
+# two server ports. Another ssh there (an old -D tunnel, another route) would send
+# the traffic out from a different address, so it is refused before any probe.
+function Test-GatewayTunnelOwned { param([hashtable]$Context,[switch]$Quiet)
+    $health=$null
+    for ($i=0; $i -lt 20; $i++) {
+        $health=Use-NodeContext $Context { Get-TunnelHealth }
+        if ($health.Status -eq 'ok') { return $true }
+        if ($health.Status -eq 'foreign') { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if (-not $Quiet) {
+        $who=if ($health.OwnerPid) { " (PID $($health.OwnerPid), $($health.OwnerName))" } else { '' }
+        Write-Host "[Err] Gateway '$($Context.Name)': local port $($Context.HTTP_PORT) or $($Context.SOCKS_PORT) is held by another program$who, not by this gateway's tunnel. Nothing was sent through it." -ForegroundColor Red
+        Write-Host "       Close that program, then: proxy-restart $($Context.Name)" -ForegroundColor Yellow
+    }
+    return $false
+}
+
 function Start-NodeTunnelOwner { param([string]$node)
     if (-not (Test-RecoveryOperation)) { Invoke-RecoveryOperation -Operation 'Start-NodeTunnelOwner' -Parameters $PSBoundParameters; return }
     if (Test-RecoverySharedProxy) {
@@ -3359,6 +3574,7 @@ function Start-NodeTunnelOwner { param([string]$node)
     try { $dir = Start-RecoveryOwner claude $Node } catch { Write-Host "[Err] $($_.Exception.Message)" -ForegroundColor Red; return $false }
     for ($i=0; $i -lt 100 -and -not (Test-Port $ctx.HTTP_PORT); $i++) { Start-Sleep -Milliseconds 100 }
     if (Test-Port $ctx.HTTP_PORT) {
+        if ($ctx.SSH_SOCKS_MODE -eq 'relay' -and -not (Test-GatewayTunnelOwned $ctx)) { return $false }
         Write-Host "[OK]  $Node tunnel up: HTTP 127.0.0.1:$($ctx.HTTP_PORT)  SOCKS 127.0.0.1:$($ctx.SOCKS_PORT)  -> $($ctx.SSH_HOST)  (self-healing; this node only)" -ForegroundColor Green
         return $true
     }
@@ -3391,6 +3607,7 @@ function tunnel-start {
         Write-Host '[Recovery] Shared owner running; retaining the established ports.'
         return
     }
+    $null=Get-RecoverySocksRoute
     # Auto-heal: a HEALTHY tunnel is reused (adopting its port if it's on a
     # fallback), a STALE ssh is killed and replaced, and a FOREIGN app keeps its
     # port - the tunnel simply falls back to the next free port instead.
@@ -3466,11 +3683,7 @@ function tunnel-start {
         return
     }
     Write-Warning 'Automatic recovery is disabled.'
-    $sshArgs = @(
-        "-N",
-        "-C",
-        "-L", "$($script:HTTP_PORT):127.0.0.1:$($script:REMOTE_PROXY_PORT)",
-        "-D", "$($script:SOCKS_PORT)",
+    $sshArgs = @("-N","-C") + @(Get-RecoverySshForwards) + @(
         "-o", "ServerAliveInterval=60",
         "-o", "ServerAliveCountMax=3",
         "-o", "ExitOnForwardFailure=yes",
@@ -3502,8 +3715,9 @@ function tunnel-start {
 
     if (Test-Port -Port $script:HTTP_PORT) {
         Write-Host "[OK]  SSH tunnel up (PID: $($proc.Id)):" -ForegroundColor Green
-        Write-Host "       HTTP  127.0.0.1:$($script:HTTP_PORT) -> VM tinyproxy:$($script:REMOTE_PROXY_PORT)   (Claude)" -ForegroundColor Green
-        Write-Host "       SOCKS 127.0.0.1:$($script:SOCKS_PORT)                                   (Chrome / apps)" -ForegroundColor Green
+        $socksTarget=if ($script:SSH_SOCKS_MODE -eq 'relay') { " -> remote SOCKS:$($script:REMOTE_SOCKS_PORT)" }
+        Write-Host "       HTTP  127.0.0.1:$($script:HTTP_PORT) -> remote HTTP:$($script:REMOTE_PROXY_PORT) (Claude)" -ForegroundColor Green
+        Write-Host "       SOCKS 127.0.0.1:$($script:SOCKS_PORT)$socksTarget (Chrome / apps)" -ForegroundColor Green
     } else {
         Write-Host "[Err] SSH tunnel failed to start within 5s" -ForegroundColor Red
         Write-Host "      Accept the host key once with 'ssh $($script:SSH_HOST)', then retry." -ForegroundColor DarkGray
@@ -3594,7 +3808,11 @@ function Invoke-NodeUp { param([string]$node,[string]$provider='claude')
     if (Test-RecoverySharedProxy) {
         $dir=Join-Path (Join-Path $HOME '.claude-proxy/clients') $ctx.Slot
         $null=[IO.Directory]::CreateDirectory($dir)
-    } else { $dir = Join-Path (Get-RecoveryRoot) $ctx.Slot }
+    } else {
+        $dir = Join-Path (Get-RecoveryRoot) $ctx.Slot
+        # tunnel-start has said why; no request goes through a port another program holds.
+        if ($ctx.SSH_SOCKS_MODE -eq 'relay' -and -not (Test-GatewayTunnelOwned $ctx -Quiet)) { return $null }
+    }
     if (-not (Wait-ProxyTransport $Provider $ctx.HTTP_PORT $ctx.SOCKS_PORT $dir)) { return $null }
     if (-not (Test-KillswitchLaunch $ctx.HTTP_PORT $ctx.SOCKS_PORT $dir)) { return $null }
     $ctx.Identity = $dir
@@ -3869,7 +4087,7 @@ function tunnel-stop {
         $c = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue
         foreach ($procId in @($c.OwningProcess | Select-Object -Unique)) {
             $name = (Get-Process -Id $procId -ErrorAction SilentlyContinue).ProcessName
-            if ($name -match '^ssh') {
+            if ($name -match '^ssh' -and (Test-RelaySshProcess $procId)) {
                 $sshPids += $procId
             } elseif ($name) {
                 Write-Host "[Skip] PID $procId ($name) on port $p - another app, left alone" -ForegroundColor DarkGray
@@ -4017,8 +4235,9 @@ function proxy-status {
         'ok' {
             $note = ''
             if ($health.HttpPort -ne $script:HTTP_PORT) { $script:HTTP_PORT = $health.HttpPort; $note = ' [fallback port]' }
-            Write-Host "[ON]  HTTP tunnel   : 127.0.0.1:$($script:HTTP_PORT) -> VM tinyproxy:$($script:REMOTE_PROXY_PORT) (Claude)$note" -ForegroundColor Green
-            Write-Host "[ON]  SOCKS tunnel  : 127.0.0.1:$($script:SOCKS_PORT) (Chrome / apps)" -ForegroundColor Green
+            $socksTarget=if ($script:SSH_SOCKS_MODE -eq 'relay') { " -> remote SOCKS:$($script:REMOTE_SOCKS_PORT)" }
+            Write-Host "[ON]  HTTP tunnel   : 127.0.0.1:$($script:HTTP_PORT) -> remote HTTP:$($script:REMOTE_PROXY_PORT) (Claude)$note" -ForegroundColor Green
+            Write-Host "[ON]  SOCKS tunnel  : 127.0.0.1:$($script:SOCKS_PORT)$socksTarget (Chrome / apps)" -ForegroundColor Green
         }
         'down' {
             Write-Host "[OFF] HTTP tunnel   : not running" -ForegroundColor Red
@@ -4190,7 +4409,8 @@ function Invoke-ProxyDoctor {
         if ($code -and $code -ne "000") {
             Write-Host "[ OK ]  api.anthropic.com reachable through the proxy (HTTP $code)" -ForegroundColor Green
         } else {
-            Write-Host "[FAIL] Proxy up but can't reach api.anthropic.com (code $code). Check the VM's tinyproxy (webproxy-status)." -ForegroundColor Red
+            $hint=if ($script:SSH_SOCKS_MODE -eq 'relay') { "Check the HTTP relay on remote port $($script:REMOTE_PROXY_PORT)." } else { "Check the VM's tinyproxy (webproxy-status)." }
+            Write-Host "[FAIL] Proxy up but can't reach api.anthropic.com (code $code). $hint" -ForegroundColor Red
         }
     }
     Write-Host ""
@@ -4238,16 +4458,18 @@ function Get-ProxyNodePorts {
     return @{HTTP_PORT=[int]$http;SOCKS_PORT=[int]$socks}
 }
 function Get-ProxyNodePortRows {
-    param([hashtable]$Settings)
+    param([hashtable]$Settings,$AdditionalNode)
     $rows=@{}; $known=@{}; $aliases=@{}
     if ($null -ne $Settings.NODE_PORTS -and $Settings.NODE_PORTS -isnot [hashtable]) { throw 'NODE_PORTS must be a hashtable.' }
     if ($Settings.NODE_PORTS) {
         foreach ($name in $Settings.NODE_PORTS.Keys) { $rows[$name]=Get-ProxyNodePorts -Name $name -Index 0 -Settings $Settings }
     }
-    foreach ($node in @(Get-ProxyNodes)) {
+    $nodes=@(Get-ProxyNodes)
+    if ($AdditionalNode) { $nodes+=$AdditionalNode }
+    foreach ($node in $nodes) {
         if ($known.ContainsKey($node.Name) -and $known[$node.Name] -ne $node.Idx) { throw "Conflicting catalogue slots for $($node.Name)." }
         $known[$node.Name]=$node.Idx
-        if ($node.Alias) { $aliases[$node.Alias]=$true }
+        if ($node.Alias -and -not $node.Gateway) { $aliases[$node.Alias]=$true }
         if (-not $rows.ContainsKey($node.Name)) { $rows[$node.Name]=Get-ProxyNodePorts -Name $node.Name -Index $node.Idx -Settings $Settings }
     }
     if ($script:LOCAL_NODES -and (Test-Path -LiteralPath $script:LOCAL_NODES)) {
@@ -4264,8 +4486,8 @@ function Get-ProxyNodePortRows {
     return $rows
 }
 function Assert-ProxyNodePorts {
-    param([hashtable]$Settings)
-    $rows=Get-ProxyNodePortRows -Settings $Settings
+    param([hashtable]$Settings,$AdditionalNode)
+    $rows=Get-ProxyNodePortRows -Settings $Settings -AdditionalNode $AdditionalNode
     $used=@{}
     foreach ($key in @('HTTP_PORT','SOCKS_PORT','NODE_HTTP_BASE','NODE_SOCKS_BASE')) {
         if (-not (Test-ProxyNodePortValue $Settings[$key])) { throw "$key must be from 1 to 65535 without leading zeroes." }
@@ -4331,6 +4553,8 @@ function Get-ProxySavedConfig { param([string]$Path=$script:PROXY_CONF,[switch]$
         foreach ($k in $data.Keys) { $saved[$k]=$data[$k] }
     }
     if (-not $SkipPortValidation) {
+        $route=Get-RecoverySocksRoute $saved
+        foreach ($key in $route.Keys) { $saved[$key]=$route[$key] }
         foreach ($k in $ports.Keys) {
             if (-not (Test-ProxyConfigPort $saved[$k])) { throw "$k must be a port from 1 to 65535 without leading zeroes. Fix: proxy-config edit." }
             $saved[$k]=[int]$saved[$k]
@@ -4375,6 +4599,7 @@ function Get-ProxyNodePlanSummary { param([hashtable]$Saved)
 function Get-ProxyConfigSummary { param([hashtable]$Saved)
     "Proxy mode: $(if ($Saved.PROXY_MODE) {$Saved.PROXY_MODE} else {'managed'}) (shared clients never manage the serving account's tunnel)"
     "Saved default ports: HTTP $($Saved.HTTP_PORT) | SOCKS $($Saved.SOCKS_PORT) | remote proxy $($Saved.REMOTE_PROXY_PORT) | SSH $($Saved.SSH_PORT)"
+    if ($Saved.SSH_SOCKS_MODE -eq 'relay') { "Saved SOCKS relay: $($Saved.SSH_HOST) remote port $($Saved.REMOTE_SOCKS_PORT)" }
     "Saved node bases: HTTP $($Saved.NODE_HTTP_BASE) | SOCKS $($Saved.NODE_SOCKS_BASE) (base + node slot)"
     'Active node ports (running owners; check connection with proxy-status):'
     '  {0,-16} {1,-22} {2,-7} {3,-7} {4,-7} {5}' -f 'Node','Server','HTTP','SOCKS','Remote','SSH'
@@ -4383,10 +4608,12 @@ function Get-ProxyConfigSummary { param([hashtable]$Saved)
         $record=Get-RecoveryStatus $dir descriptor
         if (-not $record.HTTP_PORT) { continue }
         $name=(Split-Path -Leaf $dir) -replace '^node-',''
-        '  {0,-16} {1,-22} {2,-7} {3,-7} {4,-7} {5}' -f $name,$record.SSH_HOST,$record.HTTP_PORT,$record.SOCKS_PORT,$record.REMOTE_PROXY_PORT,(Get-ProxyActiveSshPort $record)
+        $remote=if ($record.SSH_SOCKS_MODE -eq 'relay') { "$($record.REMOTE_PROXY_PORT)/$($record.REMOTE_SOCKS_PORT)" } else { $record.REMOTE_PROXY_PORT }
+        '  {0,-16} {1,-22} {2,-7} {3,-7} {4,-7} {5}' -f $name,$record.SSH_HOST,$record.HTTP_PORT,$record.SOCKS_PORT,$remote,(Get-ProxyActiveSshPort $record)
         $found=$true
-        if ((Split-Path -Leaf $dir) -eq 'main' -and
-            "$($record.HTTP_PORT):$($record.SOCKS_PORT):$($record.REMOTE_PROXY_PORT)" -ne "$($Saved.HTTP_PORT):$($Saved.SOCKS_PORT):$($Saved.REMOTE_PROXY_PORT)") {
+        if ((Split-Path -Leaf $dir) -eq 'main' -and (
+            "$($record.HTTP_PORT):$($record.SOCKS_PORT):$($record.REMOTE_PROXY_PORT)" -ne "$($Saved.HTTP_PORT):$($Saved.SOCKS_PORT):$($Saved.REMOTE_PROXY_PORT)" -or
+            [int]$record.REMOTE_SOCKS_PORT -ne [int]$Saved.REMOTE_SOCKS_PORT)) {
             $different=$true
         }
     }
@@ -4556,7 +4783,9 @@ function proxy-config {
         }
         'use-active' {
             if (-not (Use-RecoveryRecord)) { throw 'No active main tunnel. Run cc first, or choose ports with proxy-config edit.' }
-            Save-ProxyConfigValues @{HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT;SSH_PORT=$script:SSH_PORT}
+            $values=@{HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT;SSH_PORT=$script:SSH_PORT} + (Get-RecoverySocksRoute)
+            if ($script:SSH_SOCKS_MODE -eq 'relay') { $values.SSH_HOST=$script:SSH_HOST; $values.SSH_USER=$script:SSH_USER; $values.SSH_KEY=$script:SSH_KEY }
+            Save-ProxyConfigValues $values
         }
         'set' {
             if (-not $Key -or -not $PSBoundParameters.ContainsKey('Value')) { throw 'usage: proxy-config set KEY VALUE' }
@@ -5356,7 +5585,7 @@ function cc-manual {
     } else {
         $null=Use-RecoveryRecord
         $ctx=@{SSH_HOST=$script:SSH_HOST;SSH_USER=$script:SSH_USER;SSH_KEY=$script:SSH_KEY;SSH_PORT=$script:SSH_PORT
-               HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT}
+               HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT} + (Get-RecoverySocksRoute)
         $label="default node ($($script:SSH_HOST))"; $chromeName=Get-ActiveNodeName
     }
     $http=$ctx.HTTP_PORT; $socks=$ctx.SOCKS_PORT; $url="http://127.0.0.1:$http"
@@ -5381,8 +5610,9 @@ function cc-manual {
     $blocks=@()
     if (Test-RecoverySharedProxy) { $blocks += [pscustomobject]@{Name='tunnel';Title='Tunnel: shared mode - the account serving this proxy runs it. Nothing to start here.';Command=''} }
     else {
-        $blocks += [pscustomobject]@{Name='tunnel';Title="1) Tunnel - run it in its own window and keep it open (Ctrl+C stops it). -L $http = HTTP proxy for Claude/Codex, -D $socks = SOCKS5 for Chrome."
-            Command="ssh -N -C -L $($http):127.0.0.1:$($ctx.REMOTE_PROXY_PORT) -D $socks -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=15 -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new$keyArgs $dest"}
+        $forwards=(Get-RecoverySshForwards $ctx) -join ' '
+        $blocks += [pscustomobject]@{Name='tunnel';Title="1) Tunnel - run it in its own window and keep it open (Ctrl+C stops it). HTTP $http for Claude/Codex, SOCKS5 $socks for Chrome."
+            Command="ssh -N -C $forwards -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=15 -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new$keyArgs $dest"}
     }
     $blocks += [pscustomobject]@{Name='check';Title='2) Check - prints a number such as 404 or 200 (000 means the tunnel is not up).';Command="curl.exe -sS -o NUL -w '%{http_code}' -x $url https://api.anthropic.com"}
     $blocks += [pscustomobject]@{Name='claude';Title='3) Claude - in another window. Add --dangerously-skip-permissions to skip the prompts, as cc does.';Command=$claudeCmd}
