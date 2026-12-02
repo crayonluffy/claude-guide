@@ -2,7 +2,7 @@
 
 From 2.8.0, each version has one tag, `v<version>`, and a [GitHub release](https://github.com/crayonluffy/claude-guide/releases) with its release notes.
 
-### 2.14.0: gateway nodes (a paid proxy behind your own server)
+### 2.14.0: gateway nodes, and a status panel in the Windows tray
 
 - **A node can be a gateway.** A gateway is a proxy on a server that you
   already reach with SSH. It sends the traffic on through a paid proxy address
@@ -28,6 +28,15 @@ From 2.8.0, each version has one tag, `v<version>`, and a [GitHub release](https
   part: one `systemd` service for each paid address, which listens only on
   `127.0.0.1`. It uses GOST 3.3.3; the installer examines the SHA-256 of the
   download before it installs it.
+- **Windows: one tray icon and a status panel.** All connections share one
+  tray icon; before, each connection added its own. The icon shows the overall
+  state. Click it, or open **Claude Proxy** from the Start menu, to see a card
+  for each connection with its status, the Claude and Codex states, and the
+  buttons **Connect** or **Disconnect**, and **Reconnect**. **Disconnect** and
+  **Reconnect** ask first and tell you how many open sessions use the
+  connection. The panel follows the light or dark theme of Windows. Refer to
+  [Troubleshooting](troubleshooting.md). A connection that already runs keeps
+  the old icon until you restart it.
 - **Windows:** a port with only one listener (for example a program that
   listens on `127.0.0.1` but not on IPv6) was read as free. A tunnel on such a
   port was reported as "did not start", and the search for a free port could
