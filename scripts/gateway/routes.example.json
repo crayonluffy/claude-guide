@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "default_credentials_file": "/etc/iproyal-gateway/credentials/shared.json",
+  "routes": {
+    "us": {
+      "enabled": true,
+      "http_port": 13128,
+      "socks_port": 13129,
+      "upstream": {"host": "us-endpoint.example", "port": 12323}
+    },
+    "jp": {
+      "enabled": false,
+      "http_port": 13138,
+      "socks_port": 13139
+    }
+  }
+}
