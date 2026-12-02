@@ -10,6 +10,12 @@ credentials; each route runs as a separate systemd service.
 | US | 13128 | 13129 |
 | Japan | 13138 | 13139 |
 
+If a different service on the server must keep port 13128 (for example an
+existing HTTP relay), give the route another `http_port` in `routes.json`, for
+example 13130, and register that port on the clients:
+`proxy-nodes gateway add iproyal-us usvpn 13130 13129`. The two ports of a
+route only have to be free and different.
+
 Japan is disabled in the example. Supply a real Japanese endpoint and verify
 it before enabling or registering it. A US-hosted gateway can use a Japanese
 upstream; the additional network hop affects latency.

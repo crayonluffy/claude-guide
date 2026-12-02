@@ -28,6 +28,11 @@ From 2.8.0, each version has one tag, `v<version>`, and a [GitHub release](https
   part: one `systemd` service for each paid address, which listens only on
   `127.0.0.1`. It uses GOST 3.3.3; the installer examines the SHA-256 of the
   download before it installs it.
+- **Windows:** a port with only one listener (for example a program that
+  listens on `127.0.0.1` but not on IPv6) was read as free. A tunnel on such a
+  port was reported as "did not start", and the search for a free port could
+  select a port that was in use. Tunnels of this profile listen on IPv4 and
+  IPv6, thus they were not affected before gateways.
 
 ### 2.13.10 (macOS): older Macs
 
