@@ -10,6 +10,8 @@ scratch=$(mktemp -d); trap 'rm -rf "$scratch"' EXIT
 export XDG_STATE_HOME="$scratch/state" CLAUDE_PROXY_CONF="$scratch/proxy.conf"   # absent: built-in defaults
 eval "$(sed -n '/^# BEGIN PROXY RECOVERY$/,/^# END PROXY RECOVERY$/p' "$src")"
 fn _nodes_tsv _node_lookup _node_provisioned _node_slot _node_ctx
+# 2.14: the node list is the catalogue plus the gateway registry (none here).
+fn _nodes_catalogue_tsv _node_line_is_gateway _gateways_tsv _gateway_record_check _ssh_config_has_alias
 cat > "$scratch/nodes.json" <<'EOF'
 { "nodes": [
 { "name": "jp", "alias": "jpvpn", "host": "jp.example.com", "user": "", "ssh_port": 22, "proxy_port": 8888, "region": "Japan", "note": "", "hostkey": "", "slot": 0 },
