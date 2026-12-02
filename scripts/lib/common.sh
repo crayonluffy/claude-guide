@@ -563,8 +563,54 @@ _ssh_cmd_is_tunnel() {  # <command line>
 }
 # On a gateway route: is this PID the route's ssh, by its command line?
 _relay_pid_ours() {  # <pid>
-    _ssh_cmd_is_tunnel "$(ps -p "$1" -o command= 2>/dev/null)"
+    # -ww: without it ps cuts the line at COLUMNS, and the route's own ssh would look foreign.
+    _ssh_cmd_is_tunnel "$(ps -ww -p "$1" -o command= 2>/dev/null)"
 }
+# Does the registry name this gateway in a line's first field, valid or not? Such
+# a name is never used as a plain ssh alias: with a damaged registry (or an alias
+# of the same name added later) it would become an ssh -D tunnel on the
+# gateway's own local ports, and leave from the server's address unnoticed.
+_gateway_name_reserved() {  # <name>
+    local file="${CLAUDE_PROXY_GATEWAYS:-}"
+    [ -n "$1" ] && [ -n "$file" ] && [ -f "$file" ] || return 1
+    awk -v want="$1" 'BEGIN { want = tolower(want) }
+        { sub(/\r$/, ""); if ($1 != "" && $1 !~ /^#/ && tolower($1) == want) found = 1 }
+        END { exit !found }' "$file"
+}
+# For a gateway node: are its two local ports held by its own ssh? The owner's
+# published ssh, or one with exactly this route's forwards. Anything else on the
+# ports would carry the traffic somewhere else, so nothing is sent through it.
+_gateway_ports_owned() (  # <node> <owner dir>
+    _node_ctx "$1" >/dev/null 2>&1 || exit 1
+    [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" = relay ] || exit 0
+    own='' stamp=''
+    if IFS='|' read -r own stamp < "$2/ssh.pid" 2>/dev/null; then
+        [ -n "$stamp" ] && [ "$(_recovery_process_identity "$own" 2>/dev/null)" = "$stamp" ] || own=''
+    fi
+    for port in "$CLAUDE_HTTP_PORT" "$CLAUDE_SOCKS_PORT"; do
+        for pid in $(_listeners "$port"); do
+            [ "$pid" = "$own" ] && continue
+            _relay_pid_ours "$pid" && continue
+            echo "[Err] Gateway '$1': $(_proc_name "$pid" || :) (PID $pid) is on local port $port, and it is not this gateway's tunnel. Nothing was sent through it." >&2
+            echo "      Close that program, then: proxy-restart $1" >&2
+            exit 1
+        done
+        if [ -z "$(_listeners "$port")" ] && _port_bound "$port"; then
+            echo "[Err] Gateway '$1': another user's program is on local port $port, and it is not this gateway's tunnel. Nothing was sent through it." >&2
+            exit 1
+        fi
+    done
+    exit 0
+)
+# A server that does not permit the forward says so only when a connection is
+# opened: then ssh writes 'administratively prohibited' and stays up.
+_gateway_forward_blocked() (  # <node> <owner dir>
+    grep -q 'administratively prohibited' "$2/ssh.err" 2>/dev/null || exit 1
+    _node_ctx "$1" >/dev/null 2>&1 || :
+    echo "[Err] Gateway '$1': the server refuses the port forward for your login (ssh: administratively prohibited)." >&2
+    echo "      Ask the server's administrator to permit the two gateway ports for your account: PermitOpen 127.0.0.1:$CLAUDE_REMOTE_PROXY_PORT 127.0.0.1:${CLAUDE_REMOTE_SOCKS_PORT:-0}" >&2
+    exit 0
+)
 # The SOCKS side of a tunnel is 'dynamic' (ssh -D, remote SOCKS port 0) or
 # 'relay' (a second -L to the server's SOCKS listener: a gateway route). Every
 # other combination is refused, with the reason on stderr: a damaged setting
@@ -1591,13 +1637,13 @@ _gateway_record_check() {  # <name> <alias> <http> <socks> <where> [records so f
     fi
     low=$(printf '%s' "$name" | tr 'A-Z' 'a-z'); lowalias=$(printf '%s' "$alias" | tr 'A-Z' 'a-z')
     if [ "$low" = main ] || [ "$low" = "$lowalias" ] || _ssh_config_has_alias "$name"; then
-        echo "[Err] Gateway name '$name' at $where conflicts with 'main' or an ssh alias. Choose a name of its own, for example iproyal-us." >&2
+        echo "[Err] Gateway name '$name' at $where conflicts with 'main' or an ssh alias. A gateway needs a name that nothing else has." >&2
         return 1
     fi
     if [ $# -ge 7 ]; then nodes=$7; else nodes=$(_nodes_catalogue_tsv 2>/dev/null | cut -d'|' -f2,3 | tr 'A-Z' 'a-z'); fi
     while IFS='|' read -r cname calias; do
         if [ -n "$cname" ] && { [ "$cname" = "$low" ] || [ "$calias" = "$low" ]; }; then
-            echo "[Err] Gateway name '$name' at $where conflicts with the node '$cname' of the node list. Choose a name of its own, for example iproyal-us." >&2
+            echo "[Err] Gateway name '$name' at $where conflicts with the node '$cname' of the node list. A gateway needs a name that nothing else has." >&2
             return 1
         fi
     done <<< "$nodes"
@@ -1768,9 +1814,13 @@ _node_slot() {  # <node name or alias>
     local line idx name alias host
     if ! line=$(_node_lookup "$1"); then
         # Not in the node list, but a plain ssh alias: a node of its own.
-        if _ssh_config_has_alias "$1"; then echo "node-$1"; return 0; fi
-        # A damaged gateway registry hides every gateway: say that, not only 'unknown'.
+        # A damaged gateway registry hides every gateway: its reason comes first.
         _gateways_tsv >/dev/null || :
+        if _gateway_name_reserved "$1"; then
+            echo "[Err] '$1' is a gateway in $CLAUDE_PROXY_GATEWAYS, which cannot be used now (see above, or 'proxy-nodes gateway list'). It is not started as a plain ssh alias: that would not go through the gateway." >&2
+            return 1
+        fi
+        if _ssh_config_has_alias "$1"; then echo "node-$1"; return 0; fi
         echo "[Err] Unknown node '$1'. It is not in the node list ('proxy-nodes') and not an alias in ~/.ssh/config." >&2
         return 1
     fi
@@ -2193,14 +2243,18 @@ _proxy_node_use() {  # [--force] [node]
     if line=$(_node_lookup "$want"); then
         IFS='|' read -r idx name alias host user sport pport region note hostkey mode rsocks <<< "$line"
         _node_ensure_alias "$line" || return 1
-    elif _ssh_config_has_alias "$want"; then
+    elif ! _gateway_name_reserved "$want" && _ssh_config_has_alias "$want"; then
         name="$want"; alias="$want"; pport=""
         # Leaving a gateway: its HTTP port is not the VM's tinyproxy port.
         [ "${CLAUDE_SSH_SOCKS_MODE:-dynamic}" = dynamic ] || pport=8888
         echo "[Info] '$want' is not in the node catalogue but exists in ~/.ssh/config - using it as-is."
     else
         _gateways_tsv >/dev/null || :
+        if _gateway_name_reserved "$want"; then
+            echo "[Err] '$want' is a gateway in $CLAUDE_PROXY_GATEWAYS, which cannot be used now (see above, or 'proxy-nodes gateway list'). Nothing changed." >&2
+        else
         echo "[Err] Unknown node '$want'. 'proxy-nodes' lists them ('proxy-nodes --refresh' fetches the latest)."
+        fi
         return 1
     fi
     if [ "$mode" = relay ]; then newmode=relay newrs=$rsocks; fi
@@ -2278,15 +2332,22 @@ _recovery_failure_report() {  # [slot dir]
 
 # tunnel-start <node> for a node that is not the default: its own owner and ports.
 _node_tunnel_up() {  # <node>
-    local line dir attempts=0 http='' socks='' alias=''
+    local line dir attempts=0 http='' socks='' alias='' fresh=1
     if ! command -v ssh >/dev/null 2>&1; then echo "[Err] 'ssh' not found - no tunnel is possible. Install an OpenSSH client."; return 1; fi
     if line=$(_node_lookup "$1"); then _node_ensure_alias "$line" || return 1; fi
     read -r http socks alias <<< "$(_node_ctx "$1" && echo "$CLAUDE_HTTP_PORT $CLAUDE_SOCKS_PORT $CLAUDE_SSH_HOST")"
     [ -n "$http" ] || return 1
     if _is_wsl 2>/dev/null; then _ensure_ssh_agent; fi
+    ! _recovery_owner_pid "$(_recovery_root)/$(_node_slot "$1")" >/dev/null 2>&1 || fresh=0
     dir=$(_recovery_owner_start claude "$1") || return 1
     while ! _port_in_use "$http" && [ $attempts -lt 20 ]; do sleep 0.5; attempts=$((attempts+1)); done
     if _port_in_use "$http"; then
+        _gateway_ports_owned "$1" "$dir" || return 1
+        if [ "$fresh" -eq 1 ] && line=$(_node_lookup "$1") && _node_line_is_gateway "$line"; then
+            # One request through a new gateway tunnel, so a refused forward is reported now.
+            _proxy_probe "$http" 6 >/dev/null 2>&1 || :
+            if _gateway_forward_blocked "$1" "$dir"; then _recovery_owner_stop "$dir" >/dev/null; return 1; fi
+        fi
         echo "[OK]  $1 tunnel up: HTTP 127.0.0.1:$http  SOCKS 127.0.0.1:$socks  -> $alias  (self-healing; this node only)"
         return 0
     fi
@@ -2596,7 +2657,7 @@ _killswitch_check() {  # <http port> <socks port> [slot dir]
             # Without an owner (TUNNEL_WATCHDOG=0) there is no record: our tunnel is
             # the ssh that forwards this HTTP port and SOCKS port, as tunnel-start runs it.
             if [ "${CLAUDE_TUNNEL_WATCHDOG:-1}" != 1 ] && _is_ssh_name "$(_proc_name "$pid")"; then
-                if ( CLAUDE_HTTP_PORT=$http CLAUDE_SOCKS_PORT=$socks; _ssh_cmd_is_tunnel "$(ps -p "$pid" -o command= 2>/dev/null)" ); then continue; fi
+                if ( CLAUDE_HTTP_PORT=$http CLAUDE_SOCKS_PORT=$socks; _ssh_cmd_is_tunnel "$(ps -ww -p "$pid" -o command= 2>/dev/null)" ); then continue; fi
             fi
             echo "[Kill switch] $(_proc_name "$pid" || :) (PID $pid) is on proxy port $port, not the tunnel - Claude/Codex traffic could go to it. Not launched."
             echo "              Fix: close that program, or move the tunnel: $fix"
@@ -2765,7 +2826,10 @@ _node_up() {  # <node> <provider>
     tunnel-start "$1" >&2 || return 1
     if _proxy_shared; then dir=shared
     else dir=$(_recovery_identity "$(_node_slot "$1")") || return 1; fi
-    _proxy_transport_wait "$2" "$http" "$socks" "$dir" >&2 || return 1
+    if ! _proxy_transport_wait "$2" "$http" "$socks" "$dir" >&2; then
+        [ "$dir" = shared ] || _gateway_forward_blocked "$1" "$dir" || :
+        return 1
+    fi
     _killswitch_check "$http" "$socks" "$dir" >&2 || return 1
     echo "$http $socks $dir"
 }
@@ -4131,7 +4195,7 @@ chrome-proxy() {  # [node] [--profile name] [url] | --list [node]
             --profile=*)  profile="${a#--profile=}"; continue ;;
             --check)      check=1; continue ;;
         esac
-        if [ -z "$node" ] && { line=$(_node_lookup "$a") || { _ssh_config_has_alias "$a" && line="|$a|$a|"; }; }; then
+        if [ -z "$node" ] && { line=$(_node_lookup "$a") || { ! _gateway_name_reserved "$a" && _ssh_config_has_alias "$a" && line="|$a|$a|"; }; }; then
             node="$a"
         else
             if [ -z "$node" ] && printf '%s\n' "$a" | LC_ALL=C grep -Eq '^[A-Za-z][A-Za-z0-9]*$'; then

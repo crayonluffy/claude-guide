@@ -27,7 +27,8 @@ PATH="$scratch/bin:$PATH"
 eval "$(sed -n '/^# BEGIN PROXY RECOVERY$/,/^# END PROXY RECOVERY$/p' "$src")"
 fn _ssh_dest_args _tunnel_ssh_args _nodes_catalogue_tsv _nodes_tsv _node_lookup _node_active_name _node_provisioned \
    _node_local_slot _node_slot _node_ctx _ssh_config_has_alias _node_ensure_alias _node_field_ok _conf_port_valid \
-   _gateway_record_check _gateways_tsv _gateway_in_use _proxy_gateway proxy-nodes _ssh_cmd_is_tunnel
+   _gateway_record_check _gateways_tsv _gateway_in_use _proxy_gateway proxy-nodes _ssh_cmd_is_tunnel \
+   _node_line_is_gateway _gateway_name_reserved
 cat > "$scratch/nodes.json" <<'EOF'
 { "nodes": [
 { "name": "jp", "alias": "jpvpn", "host": "jp.example.com", "user": "", "ssh_port": 22, "proxy_port": 8888, "region": "Japan", "note": "", "hostkey": "", "slot": 0 },
@@ -89,6 +90,7 @@ echo 'PASS: invalid names, aliases, ports, collisions and duplicates are refused
 assert test "$(_nodes_catalogue_tsv | wc -l | tr -d ' ')" = 3
 assert test "$(_nodes_tsv | wc -l | tr -d ' ')" = 5
 assert test "$(_node_lookup usvpn | cut -d'|' -f2)" = us           # the alias still means the ordinary node
+assert test -z "$(_node_lookup usvpn 2>&1 >/dev/null)"
 assert test "$(_node_lookup iproyal-us | cut -d'|' -f2,3,7,11,12)" = 'iproyal-us|usvpn|13128|relay|13129'
 assert test "$(_node_slot iproyal-us)" = node-iproyal-us
 assert test "$(_node_slot iproyal-jp)" = node-iproyal-jp
@@ -237,8 +239,9 @@ _proc_name() { echo ssh; }
 _pid_listen_ports() { printf '%s\n' 8280 1280; }
 _listeners() { case "$1" in 8280|1280) echo "$listener";; esac; }
 _port_bound() { return 1; }
-ps() {  # the command line of a PID (ps -p <pid> -o command=)
-    case "$2" in
+ps() {  # the command line of a PID: ps -ww -p <pid> -o command= (without -ww, ps cuts it at COLUMNS)
+    [ "$1" = -ww ] || return 1
+    case "$3" in
         501) echo 'ssh -N -C -L 127.0.0.1:8280:127.0.0.1:13128 -L 127.0.0.1:1280:127.0.0.1:13129 -o ServerAliveInterval=15 usvpn' ;;
         502) echo 'ssh -N -C -L 8280:127.0.0.1:8888 -D 1280 -o ServerAliveInterval=15 usvpn' ;;
     esac
@@ -338,3 +341,62 @@ out=$( _node_ctx iproyal-us; _doctor_vm_check )
 assert test ! -e "$scratch/ssh.calls"       # a forwarding-only account cannot run commands, and none is tried
 case "$out" in *'gateway'*'13128'*) ;; *) echo "FAIL: gateway diagnosis: $out" >&2; exit 1;; esac
 echo 'PASS: status shows a gateway with its server ports; its diagnosis makes no extra ssh connection'
+
+# 15) A gateway name is never used as a plain ssh alias, also when the registry is damaged:
+#     as an alias it would be an ssh -D tunnel on the gateway's own local ports.
+_recovery_owner_pid() { return 1; }
+printf 'Host iproyal-us\n    HostName us.example.com\n' >> "$HOME/.ssh/config"      # the registry now fails: the name is an alias too
+nogw() {  # <node>: no slot, no context, no ssh command
+    local out
+    if out=$(_node_slot "$1" 2>&1); then echo "FAIL: '$1' got slot $out" >&2; exit 1; fi
+    case "$out" in *"$CLAUDE_PROXY_GATEWAYS"*) ;; *) echo "FAIL: '$1' was refused without naming the registry: $out" >&2; exit 1;; esac
+    if out=$(args "$1" 2>/dev/null); then echo "FAIL: '$1' got an ssh command: $out" >&2; exit 1; fi
+}
+nogw iproyal-us
+nogw iproyal-jp           # the whole registry is off, and its names stay reserved
+assert test "$(_node_slot devbox)" = node-devbox      # other aliases are still nodes
+printf '# claude-proxy gateways v1\niproyal-us usvpn 13128 13129\n' > "$CLAUDE_PROXY_GATEWAYS"   # spaces, not tabs
+nogw iproyal-us
+fn _proxy_node_use
+if out=$(_proxy_node_use iproyal-us 2>&1); then echo 'FAIL: a reserved gateway name became the default as a plain alias' >&2; exit 1; fi
+assert test ! -e "$CLAUDE_PROXY_CONF"
+cp "$scratch/ssh-config.before" "$HOME/.ssh/config"
+printf '# claude-proxy gateways v1\niproyal-us\tusvpn\t13128\t13129\niproyal-jp\tusvpn\t13138\t13139\n' > "$CLAUDE_PROXY_GATEWAYS"
+echo 'PASS: a name in the gateway registry never falls back to a plain ssh alias'
+
+# 16) Starting a gateway: its ports must be held by its own ssh, and a refused forward is reported.
+fn _node_tunnel_up _gateway_ports_owned _gateway_forward_blocked
+ps() {
+    [ "$1" = -ww ] || return 1
+    case "$3" in
+        501) echo 'ssh -N -C -L 127.0.0.1:8280:127.0.0.1:13128 -L 127.0.0.1:1280:127.0.0.1:13129 -o ServerAliveInterval=15 usvpn' ;;
+        502) echo 'ssh -N -C -L 8280:127.0.0.1:8888 -D 1280 -o ServerAliveInterval=15 usvpn' ;;
+    esac
+}
+_is_wsl() { return 1; }
+ndir="$(_recovery_root)/node-iproyal-us"; mkdir -p "$ndir"; rm -f "$ndir/ssh.pid" "$ndir/ssh.err"
+_recovery_owner_pid() { [ "${1##*/}" = node-iproyal-us ] && echo 1; }      # its owner already runs
+_recovery_owner_start() { echo "$ndir"; }
+_recovery_owner_stop() { echo stopped >> "$scratch/owner.stops"; }
+_recovery_failure_report() { :; }
+_port_in_use() { return 0; }
+_proxy_probe() { echo probed >> "$scratch/probes"; echo 'ok 0 200 404'; }
+( _node_ctx iproyal-us; _recovery_record_write "$ndir" )
+_listeners() { case "$1" in 8280|1280) echo "$listener";; esac; }
+listener=501
+out=$(_node_tunnel_up iproyal-us 2>&1) || { echo "FAIL: the gateway's own tunnel was refused: $out" >&2; exit 1; }
+case "$out" in *'[OK]  iproyal-us tunnel up'*) ;; *) echo "FAIL: start message: $out" >&2; exit 1;; esac
+listener=502
+if out=$(_node_tunnel_up iproyal-us 2>&1); then echo "FAIL: a foreign ssh on the gateway ports was reported as the tunnel: $out" >&2; exit 1; fi
+case "$out" in *'PID 502'*'not this gateway'*) ;; *) echo "FAIL: foreign listener message: $out" >&2; exit 1;; esac
+case "$out" in *'[OK]'*) echo "FAIL: [OK] printed for a foreign listener: $out" >&2; exit 1;; esac
+assert test ! -e "$scratch/owner.stops"                # the owner is not ours to stop here: it waits for the port
+# A new tunnel is tried once: a server that refuses the forward says so only when a connection is made.
+_recovery_owner_pid() { return 1; }
+listener=501
+_proxy_probe() { echo 'channel 2: open failed: administratively prohibited: open failed' >> "$ndir/ssh.err"; echo 'dead 56 000 000'; }
+if out=$(_node_tunnel_up iproyal-us 2>&1); then echo "FAIL: a refused forward was reported as up: $out" >&2; exit 1; fi
+case "$out" in *'PermitOpen 127.0.0.1:13128 127.0.0.1:13129'*) ;; *) echo "FAIL: refused forward message: $out" >&2; exit 1;; esac
+assert test -s "$scratch/owner.stops"
+unset -f ps
+echo 'PASS: a gateway start checks who holds its ports and reports a forward the server refuses'

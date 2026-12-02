@@ -4784,7 +4784,10 @@ function proxy-config {
         'use-active' {
             if (-not (Use-RecoveryRecord)) { throw 'No active main tunnel. Run cc first, or choose ports with proxy-config edit.' }
             $values=@{HTTP_PORT=$script:HTTP_PORT;SOCKS_PORT=$script:SOCKS_PORT;REMOTE_PROXY_PORT=$script:REMOTE_PROXY_PORT;SSH_PORT=$script:SSH_PORT} + (Get-RecoverySocksRoute)
-            if ($script:SSH_SOCKS_MODE -eq 'relay') { $values.SSH_HOST=$script:SSH_HOST; $values.SSH_USER=$script:SSH_USER; $values.SSH_KEY=$script:SSH_KEY }
+            # The route is saved whole: when the running or the saved default is a gateway, the server
+            # goes with it. A gateway's ports with another server (or the reverse) would be a route nobody chose.
+            $savedMode=(Get-ProxySavedConfig -SkipPortValidation).SSH_SOCKS_MODE
+            if ($script:SSH_SOCKS_MODE -eq 'relay' -or $savedMode -eq 'relay') { $values.SSH_HOST=$script:SSH_HOST; $values.SSH_USER=$script:SSH_USER; $values.SSH_KEY=$script:SSH_KEY }
             Save-ProxyConfigValues $values
         }
         'set' {

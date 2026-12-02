@@ -3,20 +3,24 @@ $ErrorActionPreference='Stop'
 if (-not $Isolated) {
     $scratch=Join-Path ([IO.Path]::GetTempPath()) ('proxy-gateways-'+[guid]::NewGuid())
     $null=[IO.Directory]::CreateDirectory($scratch)
-    $previousProfile=$env:USERPROFILE
+    # Windows PowerShell 5.1 builds $HOME from HOMEDRIVE and HOMEPATH, not from USERPROFILE.
+    $previous=@{USERPROFILE=$env:USERPROFILE;HOMEDRIVE=$env:HOMEDRIVE;HOMEPATH=$env:HOMEPATH}
     try {
         $env:USERPROFILE=$scratch
+        $env:HOMEDRIVE=[IO.Path]::GetPathRoot($scratch).TrimEnd('\')
+        $env:HOMEPATH=$scratch.Substring($env:HOMEDRIVE.Length)
         & powershell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Isolated
         if ($LASTEXITCODE) { throw 'Gateway tests failed in the isolated profile.' }
     } finally {
-        $env:USERPROFILE=$previousProfile
+        foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name,$previous[$name]) }
         if ((Split-Path -Parent $scratch) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and (Split-Path -Leaf $scratch) -like 'proxy-gateways-*') {
             Remove-Item -LiteralPath $scratch -Recurse -Force
         }
     }
     return
 }
-if ($HOME -ne $env:USERPROFILE -or (Split-Path -Leaf $HOME) -notlike 'proxy-gateways-*') { throw 'Expected isolated USERPROFILE.' }
+if ((Split-Path -Leaf $env:USERPROFILE) -notlike 'proxy-gateways-*') { throw 'Expected isolated USERPROFILE.' }
+if ($HOME -ne $env:USERPROFILE) { Set-Variable -Name HOME -Value $env:USERPROFILE -Force -Scope Global }   # as tests/proxy-node-trust.ps1 does
 $profileSource=Join-Path $PSScriptRoot '../scripts/claude-proxy.ps1'
 $tokens=$null; $errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($profileSource,[ref]$tokens,[ref]$errors)
